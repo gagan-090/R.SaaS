@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:rsaas_hub/rsaas_hub.dart';
 
+import 'device_network.dart';
 import 'hub_api.dart';
 
 class HubHostConfig {
@@ -57,6 +58,8 @@ class HubHost {
     _server = HubServer(_hub!, hubName: Platform.localHostname, refreshStaff: _worker!.pullOnce, addStaff: cloud.addStaff, consoleSession: cloud.consoleSession,
         certFingerprint: fingerprint, cloudUrl: c.cloudUrl, addresses: addresses);
     await _server!.start(port: port, tls: tls.context());
+    await useWifi(false); // a terminal that becomes the main device: back to the normal network for the cloud
+    await keepHubRunning(true);
     _worker!.start();
     // devices on another floor / router / ISP reach this hub through the cloud (needs internet on both sides)
     _relay = RelayClient(c.cloudUrl, c.cloudDeviceToken, _server!.handler, events: _hub!.events, branchId: c.branchId)..start();
@@ -111,6 +114,7 @@ class HubHost {
   }
 
   Future<void> stop() async {
+    await keepHubRunning(false);
     _relay?.stop();
     _relay = null;
     _worker?.stop();

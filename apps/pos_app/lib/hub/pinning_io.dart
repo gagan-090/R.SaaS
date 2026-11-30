@@ -12,13 +12,14 @@ String _fp(X509Certificate c) => sha256.convert(c.der).bytes.map((b) => b.toRadi
 
 /// Accepts the hub's self-signed certificate only when its SHA-256 fingerprint equals the one from the pairing QR.
 HttpClient _pinned(String? fingerprint) => HttpClient()
-  ..connectionTimeout = const Duration(seconds: 5)
+  ..connectionTimeout = const Duration(seconds: 8) // includes the TLS handshake, slow on a phone or tablet main device
   ..badCertificateCallback = (cert, host, port) => fingerprint != null && _fp(cert) == fingerprint;
 
 http.Client pinnedHttpClient(String? fingerprint) => IOClient(_pinned(fingerprint));
 
 WebSocketChannel connectPinnedWebSocket(Uri uri, String? fingerprint) =>
-    IOWebSocketChannel.connect(uri, customClient: _pinned(fingerprint));
+    // the ping notices a connection that died silently (Wi-Fi switched), which otherwise looks alive for minutes
+    IOWebSocketChannel.connect(uri, customClient: _pinned(fingerprint), pingInterval: const Duration(seconds: 15));
 
 /// A main device answering on the restaurant Wi-Fi: its address, the certificate fingerprint it presented (pinned for
 /// everything after), and its /pairing/info (restaurant name, hub name, branch).
@@ -30,17 +31,18 @@ bool _privateIp(String ip) {
 }
 
 /// Finds BhojMitra main devices on this device's Wi-Fi / Ethernet: probes every address of the local /24 network on
-/// the hub port (64 at a time, under a second each), or only [onlyHost] when the address was typed in.
+/// the hub port (64 at a time, under a second each unless something listens there), or only [onlyHost] when the address was typed in.
 /// No multicast or extra permissions needed. The certificate is trusted on first use and pinned from then on.
 /// A typed-in address gets [typedTimeout] (a phone main device can take a few seconds for the TLS handshake) and one
 /// more try (iPhone: the first try only shows the "Local Network" prompt). [onError] gets why a typed address failed.
 Future<List<ProbedHub>> probeHubs({String? onlyHost, int port = 8443, Duration timeout = const Duration(milliseconds: 900),
-    Duration typedTimeout = const Duration(seconds: 6), void Function(Object error)? onError}) async {
-  final hosts = <String>[];
+    Duration typedTimeout = const Duration(seconds: 6), List<String>? hosts, void Function(Object error)? onError}) async {
+  final scan = hosts == null;
+  hosts = [...?hosts];
   if (onlyHost != null) {
     timeout = typedTimeout;
     hosts.add(onlyHost);
-  } else {
+  } else if (scan) {
     final own = <String>{};
     for (final ni in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
       final n = ni.name.toLowerCase();
@@ -59,18 +61,27 @@ Future<List<ProbedHub>> probeHubs({String? onlyHost, int port = 8443, Duration t
   }
   final found = <ProbedHub>[];
   Future<void> probe(String h) async {
+    if (onlyHost == null) {
+      // a closed or missing address is skipped fast; one that is listening gets the full time for its TLS handshake
+      try {
+        (await Socket.connect(h, port, timeout: timeout)).destroy();
+      } catch (_) {
+        return;
+      }
+    }
+    final wait = typedTimeout;
     String? fp;
     final c = HttpClient()
-      ..connectionTimeout = timeout
+      ..connectionTimeout = wait
       ..badCertificateCallback = (cert, host, p) {
         fp = _fp(cert);
         return true; // trust on first use: only /pairing/info is read this way
       };
     try {
-      final req = await c.getUrl(Uri.parse('https://$h:$port/hub/v1/pairing/info')).timeout(timeout);
-      final res = await req.close().timeout(timeout * 2);
+      final req = await c.getUrl(Uri.parse('https://$h:$port/hub/v1/pairing/info')).timeout(wait);
+      final res = await req.close().timeout(wait);
       if (res.statusCode != 200) return;
-      final j = jsonDecode(await res.transform(utf8.decoder).join().timeout(timeout * 2));
+      final j = jsonDecode(await res.transform(utf8.decoder).join().timeout(wait));
       if (j is! Map<String, dynamic> || fp == null || !j.containsKey('certFingerprint')) return;
       if (j['certFingerprint'] != null && j['certFingerprint'] != fp) return; // the certificate is not the one it claims
       found.add((host: h, port: port, fingerprint: fp!, info: j));

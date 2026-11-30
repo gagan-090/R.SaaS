@@ -39,6 +39,17 @@ class ApiClient {
   String? refreshToken;
   void Function()? onSessionExpired;
 
+  /// Network failures in words the person can act on (not "SocketException … errno = 7").
+  Future<http.Response> _fetch(http.Request req) async {
+    try {
+      return await http.Response.fromStream(await _http.send(req));
+    } on http.ClientException catch (e) {
+      throw ApiException(0, 'offline', e.message.contains('host lookup')
+          ? 'This device has no internet right now. Check its Wi-Fi internet, then try again. Billing keeps working.'
+          : 'Could not reach the server. Check the internet on this device, then try again.');
+    }
+  }
+
   Future<dynamic> _send(String method, String path, {Object? body, Map<String, String>? query, Map<String, String>? headers, String? bearer, bool retry = true}) async {
     final uri = Uri.parse('$_base$path').replace(queryParameters: query == null || query.isEmpty ? null : query);
     final req = http.Request(method, uri)
@@ -47,7 +58,7 @@ class ApiClient {
     final tok = bearer ?? accessToken;
     if (tok != null) req.headers['authorization'] = 'Bearer $tok';
     if (body != null) req.body = jsonEncode(body);
-    final res = await http.Response.fromStream(await _http.send(req));
+    final res = await _fetch(req);
     if (res.statusCode == 401 && retry && bearer == null && (refreshToken != null || renewSession != null) && !path.startsWith('/auth/')) {
       if (await _refresh()) return _send(method, path, body: body, query: query, headers: headers, retry: false);
       onSessionExpired?.call();
@@ -64,7 +75,7 @@ class ApiClient {
   Future<Uint8List> getBytes(String path, {bool retry = true}) async {
     final req = http.Request('GET', Uri.parse('$_base$path'));
     if (accessToken != null) req.headers['authorization'] = 'Bearer $accessToken';
-    final res = await http.Response.fromStream(await _http.send(req));
+    final res = await _fetch(req);
     if (res.statusCode == 401 && retry && (refreshToken != null || renewSession != null) && await _refresh()) return getBytes(path, retry: false);
     if (res.statusCode >= 400) {
       final m = (() {

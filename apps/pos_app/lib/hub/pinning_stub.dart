@@ -10,4 +10,4 @@ typedef ProbedHub = ({String host, int port, String fingerprint, Map<String, dyn
 
 /// No LAN scanning in a browser.
 Future<List<ProbedHub>> probeHubs({String? onlyHost, int port = 8443, Duration timeout = const Duration(milliseconds: 900),
-    Duration typedTimeout = const Duration(seconds: 6), void Function(Object error)? onError}) async => const [];
+    Duration typedTimeout = const Duration(seconds: 6), List<String>? hosts, void Function(Object error)? onError}) async => const [];

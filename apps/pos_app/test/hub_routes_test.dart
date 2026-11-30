@@ -127,6 +127,100 @@ void main() {
     expect(got.first['data'], {'openOrders': []});
   });
 
+  test('a freshly joined device (one address, no relay yet) learns the relay on its Wi-Fi and uses it on another floor', () async {
+    var sameWifi = true;
+    (List<String>, String?)? learned;
+    final api = HttpHubApi(
+      baseUrl: lan1,
+      deviceToken: 'dev',
+      certFingerprint: 'AA:BB',
+      onRoutes: (l, r) => learned = (l, r),
+      scan: () async => const [],
+      client: MockClient((r) async {
+        if (r.url.host == 'cloud.test') return json({'via': 'relay'});
+        if (!sameWifi) throw http.ClientException('No route to host');
+        if (r.url.path.endsWith('/pairing/info')) {
+          return json({'certFingerprint': 'AA:BB', 'addresses': ['192.168.1.5'], 'cloudUrl': 'https://cloud.test/api/v1', 'branchId': '01900000-0000-7000-8000-000000000b01'});
+        }
+        return json({'via': 'lan'});
+      }),
+    );
+    expect(await api.state(), {'via': 'lan'});
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(learned?.$2, relay);
+    sameWifi = false;
+    expect(await api.state(), {'via': 'relay'});
+  });
+
+  test('a live connection that drops picks the route again, with no request needed (idle device on another floor)', () async {
+    final api = HttpHubApi(
+      baseUrl: 'https://127.0.0.1:1/hub/v1', // health answers through the mock; the WebSocket cannot connect
+      deviceToken: 'dev',
+      relayUrl: relay,
+      client: MockClient((r) async => json({'ok': true})),
+    );
+    expect(await api.state(), {'ok': true});
+    expect(api.activeUrl, isNotNull);
+    await expectLater(api.events().drain<void>(), throwsA(anything));
+    expect(api.activeUrl, isNull);
+  });
+
+  test('the phone prefers mobile data (Wi-Fi without internet): the main device is reached over the Wi-Fi itself', () async {
+    var onWifi = false;
+    final api = HttpHubApi(
+      baseUrl: lan1,
+      deviceToken: 'dev',
+      certFingerprint: 'AA:BB',
+      onRoutes: (_, _) {},
+      scan: () async => const [],
+      wifi: (on) async {
+        onWifi = on;
+        return true;
+      },
+      client: MockClient((r) async {
+        if (!onWifi) throw http.ClientException('No route to host');
+        return json({'ok': true});
+      }),
+    );
+    expect(await api.state(), {'ok': true});
+    expect(onWifi, isTrue);
+  });
+
+  test('not found on the Wi-Fi either: the phone goes back to its own network for the relay', () async {
+    final calls = <bool>[];
+    final api = HttpHubApi(
+      baseUrl: lan1,
+      deviceToken: 'dev',
+      certFingerprint: 'AA:BB',
+      relayUrl: relay,
+      onRoutes: (_, _) {},
+      scan: () async => const [],
+      wifi: (on) async {
+        calls.add(on);
+        return true;
+      },
+      client: MockClient((r) async => r.url.host == 'cloud.test' ? json({'ok': true}) : throw http.ClientException('x')),
+    );
+    expect(await api.state(), {'ok': true});
+    expect(calls, [true, false]);
+  });
+
+  test('the main device was set up again: says to join again and never connects to the new certificate', () async {
+    final api = HttpHubApi(
+      baseUrl: lan1,
+      deviceToken: 'dev',
+      certFingerprint: 'AA:BB',
+      relayUrl: relay,
+      onRoutes: (_, _) {},
+      scan: () async => [(host: '192.168.1.40', port: 8443, fingerprint: 'CC:DD', info: const <String, dynamic>{'branchId': '01900000-0000-7000-8000-000000000b01'})],
+      client: MockClient((r) async => r.url.host == 'cloud.test' ? json({'code': 'hub_offline'}, 503) : throw http.ClientException('x')),
+    );
+    await expectLater(api.state(), throwsA(isA<HubApiException>()));
+    await Future<void>.delayed(Duration.zero);
+    await expectLater(api.state(), throwsA(isA<HubApiException>().having((e) => e.message, 'message', contains('join it again'))));
+    expect(api.activeUrl, isNull);
+  });
+
   test('one address and no relay: requests go straight to it, as before', () async {
     final seen = <String>[];
     final api = HttpHubApi(baseUrl: lan1, deviceToken: 'dev', client: MockClient((r) async {

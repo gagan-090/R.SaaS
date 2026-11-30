@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'device_network.dart';
 import 'pinning.dart';
 
 typedef Json = Map<String, dynamic>;
@@ -87,12 +88,13 @@ String newIdempotencyKey() {
 /// Routes it learns from the hub (`/pairing/info`) or finds again after the hub's IP changed go to [onRoutes].
 class HttpHubApi extends HubApi {
   HttpHubApi({required this.baseUrl, required this.deviceToken, String? certFingerprint, http.Client? client, List<String> alternates = const [],
-      String? relayUrl, this.onRoutes, Future<List<ProbedHub>> Function()? scan})
+      String? relayUrl, this.onRoutes, Future<List<ProbedHub>> Function()? scan, Future<bool> Function(bool on)? wifi})
       : _fingerprint = certFingerprint,
         _http = client ?? pinnedHttpClient(certFingerprint),
         _lan = {baseUrl, ...alternates}.toList(),
         _relay = relayUrl,
-        _scan = scan ?? probeHubs;
+        _scan = scan ?? probeHubs,
+        _wifi = wifi ?? useWifi;
 
   final String baseUrl; // https://192.168.1.10:8443/hub/v1
   final String deviceToken;
@@ -108,12 +110,23 @@ class HttpHubApi extends HubApi {
   bool _learned = false;
   DateTime _lanCheckedAt = DateTime.now();
   DateTime? _scannedAt;
+  final Future<bool> Function(bool on) _wifi;
+  bool _bound = false; // connections are held on the Wi-Fi (see [useWifi])
+  String? _otherHub; // this branch's main device answered with a new certificate (set up again)
 
   /// The route in use right now (null until the first request picks one).
   String? get activeUrl => _active;
   bool get viaRelay => _active != null && _active == _relay;
 
-  bool get _single => _lan.length == 1 && _relay == null;
+  /// Nothing else to try: one address, no relay, and routes are not learned (the main device reaching its own hub).
+  bool get _single => _lan.length == 1 && _relay == null && onRoutes == null;
+
+  /// Forgets a route that stopped working: the next request or live connection picks again (and asks for its routes).
+  void _drop(String base) {
+    if (_active != base) return;
+    _active = null;
+    _learned = false;
+  }
 
   Future<String> _route() {
     final a = _active;
@@ -136,8 +149,10 @@ class HttpHubApi extends HubApi {
     final c = Completer<String?>();
     var left = _lan.length;
     if (left == 0) return Future.value(null);
+    // with no relay to fall back on, give a slow main device (a phone's TLS handshake) longer
+    final wait = Duration(seconds: _relay != null ? 4 : 8);
     for (final u in List.of(_lan)) {
-      _http.get(Uri.parse('$u/health')).timeout(const Duration(seconds: 4)).then((r) {
+      _http.get(Uri.parse('$u/health')).timeout(wait).then((r) {
         if (r.statusCode == 200 && !c.isCompleted) c.complete(u);
       }, onError: (_) {}).whenComplete(() {
         if (--left == 0 && !c.isCompleted) c.complete(null);
@@ -147,17 +162,37 @@ class HttpHubApi extends HubApi {
   }
 
   Future<String> _pick() async {
-    final lan = await _firstLan();
+    if (_bound) _bound = !await _wifi(false);
+    var lan = await _firstLan();
     _lanCheckedAt = DateTime.now();
+    // the phone prefers mobile data or a VPN (a Wi-Fi without internet): look on the Wi-Fi itself
+    if (lan == null && onRoutes != null && await _wifi(true)) {
+      _bound = true;
+      lan = await _firstLan();
+      if (lan == null) {
+        await _rediscover();
+        lan = _active;
+      }
+      if (lan == null) _bound = !await _wifi(false);
+    }
     final pick = lan ?? _relay;
     if (pick == null) {
       unawaited(_rediscover());
-      throw HubApiException(0, 'hub_offline', 'Kitchen hub offline');
+      throw _offline();
     }
     if (lan == null) unawaited(_rediscover());
-    _active = pick;
-    unawaited(_learn(pick));
-    return pick;
+    return _active = pick;
+  }
+
+  /// "Kitchen hub offline", with the reason the person can act on (and what to report when they cannot).
+  HubApiException _offline() {
+    final host = Uri.parse(baseUrl).host;
+    final why = _otherHub != null
+        ? 'The main device at $_otherHub was set up again, so this device has to join it again.'
+        : _relay != null
+            ? 'No answer from the main device at $host, and it is not connected to the internet.'
+            : 'No answer from the main device at $host. Check that BhojMitra is open there and both are on the same Wi-Fi.';
+    return HubApiException(0, 'hub_offline', 'Kitchen hub offline. $why');
   }
 
   /// The hub's other addresses and its cloud relay, from the hub itself (once per connection).
@@ -193,16 +228,22 @@ class HttpHubApi extends HubApi {
   }
 
   /// Nothing answered on the known addresses: the main device may have a new IP on this Wi-Fi. Scan for the same
-  /// certificate (at most every 2 minutes).
+  /// certificate (at most every 20 seconds).
   Future<void> _rediscover() async {
     final fp = _fingerprint;
     if (fp == null || onRoutes == null) return;
     final last = _scannedAt;
-    if (last != null && DateTime.now().difference(last) < const Duration(minutes: 2)) return;
+    if (last != null && DateTime.now().difference(last) < const Duration(seconds: 20)) return;
     _scannedAt = DateTime.now();
     try {
       for (final h in await _scan()) {
-        if (h.fingerprint != fp) continue;
+        if (h.fingerprint != fp) {
+          // never connect to it; only say so when it claims to be the same branch
+          final branch = h.info['branchId'];
+          if (branch is String && (_relay?.contains('/b/$branch/') ?? false)) _otherHub = h.host;
+          continue;
+        }
+        _otherHub = null;
         final u = 'https://${h.host}:${h.port}/hub/v1';
         if (!_lan.contains(u)) _lan.insert(0, u);
         _active = u;
@@ -231,10 +272,13 @@ class HttpHubApi extends HubApi {
       }
       // the relay answers for the hub when the hub is not connected to it
       final relayDown = relay && res != null && res.statusCode == 503 && res.body.contains('hub_offline');
-      if (res != null && !relayDown) return res;
-      if (_active == base) _active = null;
+      if (res != null && !relayDown) {
+        if (!relay) unawaited(_learn(base)); // every joined device learns the other routes while it is on the hub's Wi-Fi
+        return res;
+      }
+      _drop(base);
       final canRetry = attempt == 0 && !_single && (method == 'GET' || failure is! TimeoutException || relayDown);
-      if (!canRetry) throw HubApiException(0, 'hub_offline', 'Kitchen hub offline');
+      if (!canRetry) throw _offline();
     }
   }
 
@@ -370,7 +414,16 @@ class HttpHubApi extends HubApi {
       return;
     }
     final ws = connectPinnedWebSocket(Uri.parse('${base.replaceFirst('http', 'ws')}/events?deviceToken=${Uri.encodeQueryComponent(deviceToken)}'), _fingerprint);
-    yield* ws.stream.map((m) => jsonDecode(m as String) as Json);
+    try {
+      await ws.ready;
+      await for (final m in ws.stream) {
+        yield jsonDecode(m as String) as Json;
+      }
+    } catch (_) {
+      _drop(base); // e.g. the phone moved to another floor's Wi-Fi: reconnect over whichever route works now
+      rethrow;
+    }
+    _drop(base);
   }
 
   /// Live events through the cloud relay (long-poll): the state first, then each change. Ends when the restaurant
@@ -380,7 +433,7 @@ class HttpHubApi extends HubApi {
     Future<Json> poll(int? after) async {
       final res = await _http.get(Uri.parse(after == null ? url : '$url?after=$after'), headers: _h).timeout(const Duration(seconds: 40));
       if (res.statusCode != 200) {
-        if (_active == relay) _active = null;
+        _drop(relay);
         throw HubApiException(res.statusCode, 'hub_offline', 'Kitchen hub offline');
       }
       return jsonDecode(res.body) as Json;
@@ -458,7 +511,12 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
     if (parts.length > 1) port = int.tryParse(parts[1]) ?? 8443;
   }
   Object? why;
+  await useWifi(false);
   var hubs = await probeHubs(onlyHost: only, port: port, onError: (e) => why = e);
+  if (hubs.isEmpty && await useWifi(true)) {
+    hubs = await probeHubs(onlyHost: only, port: port, onError: (e) => why = e);
+    if (hubs.isEmpty) await useWifi(false);
+  }
   if (hubs.isEmpty && only == null && !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
     // iPhone: the first scan only brings up the "Local Network" prompt; scan again once it is answered
     await Future<void>.delayed(const Duration(seconds: 2));
