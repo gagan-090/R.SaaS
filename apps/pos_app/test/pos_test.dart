@@ -128,7 +128,7 @@ void main() {
     await t.pumpWidget(ProviderScope(overrides: [
       deviceStoreProvider.overrideWithValue(store),
       hubApiFactoryProvider.overrideWithValue((_) => FakeHubApi()),
-      joinHubFnProvider.overrideWithValue(({required email, required pin, required deviceName, required platform, host}) async {
+      joinHubFnProvider.overrideWithValue(({required email, required pin, required deviceName, required platform, host, choose}) async {
         calls.add('$email|$pin|$deviceName|${host ?? '-'}');
         return const JoinedHub(baseUrl: 'https://10.0.0.5:8443/hub/v1', deviceToken: 'issued-device-token', fingerprint: 'AA:BB', restaurant: 'Demo Dhaba', userName: 'Ravi');
       }),
@@ -158,7 +158,7 @@ void main() {
     await t.pumpWidget(ProviderScope(overrides: [
       deviceStoreProvider.overrideWithValue(store),
       hubApiFactoryProvider.overrideWithValue((_) => FakeHubApi()),
-      joinHubFnProvider.overrideWithValue(({required email, required pin, required deviceName, required platform, host}) async {
+      joinHubFnProvider.overrideWithValue(({required email, required pin, required deviceName, required platform, host, choose}) async {
         typedHost = host;
         if (answer++ == 0) return null;
         throw HubApiException(401, 'invalid_credentials', 'Wrong email or PIN');

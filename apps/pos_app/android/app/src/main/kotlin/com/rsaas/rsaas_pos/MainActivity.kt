@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -20,6 +22,12 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "useWifi" -> result.success(useWifi(on))
                     "keepHubRunning" -> result.success(keepHubRunning(on))
+                    "batteryLimited" -> result.success(
+                        Build.VERSION.SDK_INT >= 23 && !(getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName))
+                    "batterySettings" -> {
+                        if (Build.VERSION.SDK_INT >= 23) startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        result.success(Build.VERSION.SDK_INT >= 23)
+                    }
                     else -> result.notImplemented()
                 }
             } catch (e: Exception) {

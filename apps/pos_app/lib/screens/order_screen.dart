@@ -94,7 +94,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
     try {
       final r = await _api.sendKot(widget.orderId);
       await _load();
-      if (mounted) toast(context, 'KOT #${r['kotNo']} sent to the kitchen');
+      if (mounted) toast(context, 'KOT #${r['kotLabel'] ?? r['kotNo']} sent to the kitchen');
       HapticFeedback.mediumImpact();
     } catch (e) {
       if (mounted) toast(context, errText(e), error: true);
@@ -383,14 +383,14 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
             child: Row(children: [
               Icon(Icons.notifications_active_rounded, color: p.success, size: 18),
               const SizedBox(width: HPSpace.sm),
-              Expanded(child: Text('Ready at the pass: KOT ${ready.map((k) => '#${k['kot_no']}').join(', ')}', style: HPType.label(p.text))),
+              Expanded(child: Text('Ready at the pass: KOT ${ready.map((k) => '#${k['kot_label'] ?? k['kot_no']}').join(', ')}', style: HPType.label(p.text))),
             ]),
           ),
         Wrap(spacing: HPSpace.xs, runSpacing: HPSpace.xs, crossAxisAlignment: WrapCrossAlignment.center, children: [
           for (final k in tickets) ...[
             StatusChip(
               key: Key('kot-${k['kot_no']}-${k['status']}'),
-              label: 'KOT ${k['kot_no']} · ${k['status']}',
+              label: 'KOT ${k['kot_label'] ?? k['kot_no']} · ${k['status']}',
               icon: k['status'] == 'ready' ? Icons.notifications_active_rounded : Icons.soup_kitchen_outlined,
               tone: switch (k['status']) { 'ready' => HPTone.success, 'served' => HPTone.neutral, _ => HPTone.pending },
             ),
@@ -401,7 +401,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
                 avatar: Icon(_nextKot[k['status']]!.$3, size: 16),
                 label: Text(_nextKot[k['status']]!.$2),
                 visualDensity: VisualDensity.compact,
-                onPressed: () => _do(() => _api.setTicketStatus(k['id'] as String, _nextKot[k['status']]!.$1), done: 'KOT ${k['kot_no']}: ${_nextKot[k['status']]!.$2.toLowerCase()}'),
+                onPressed: () => _do(() => _api.setTicketStatus(k['id'] as String, _nextKot[k['status']]!.$1), done: 'KOT ${k['kot_label'] ?? k['kot_no']}: ${_nextKot[k['status']]!.$2.toLowerCase()}'),
               ),
           ],
         ]),

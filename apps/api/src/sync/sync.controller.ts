@@ -18,6 +18,9 @@ const RegisterHubBody = z.object({
   platform: z.enum(['windows', 'android', 'ios']),
   // a branch has one main device; to move it, revoke the old one in the console (Devices) or send replace: true
   replace: z.boolean().optional(),
+  // plan feature multi_floor_hub: the floor this main device serves (none = every floor), or allFloors: true
+  floorId: z.string().uuid().optional(),
+  allFloors: z.boolean().optional(),
 });
 const PushBody = z.object({
   events: z
@@ -29,6 +32,7 @@ const PushBody = z.object({
         op: z.string().min(1).max(20),
         payload: z.record(z.string(), z.unknown()),
         createdAt: z.string().datetime({ offset: true }),
+        hlc: z.string().max(80).optional(),
       }),
     )
     .max(200),
@@ -40,6 +44,7 @@ const DevicesBody = z.object({
     user: z.object({ id: z.string().max(64), name: z.string().max(120), roles: z.array(z.string().max(40)).max(10) }).nullable(),
     signedInAt: z.string().max(40).nullable(), signedIn: z.boolean(),
   })).max(200),
+  addresses: z.array(z.string().regex(/^\d{1,3}(\.\d{1,3}){3}$/)).max(10).optional(),
 });
 const PromotionCodeBody = z.object({ requestId: z.string().uuid(), codeHash: z.string().regex(/^[0-9a-f]{64}$/) });
 const ClaimBody = z.object({ code: z.string().min(16).max(128), name: z.string().trim().min(1).max(60).optional(), platform: z.enum(['windows', 'android', 'ios']) });
@@ -64,18 +69,21 @@ export class SyncController {
       const branch = branches[0];
       if (!branch) throw notFound('Branch');
       if (a.branchIds.length && !a.branchIds.includes(branch.id)) throw forbidden('branch_scope', 'Not your branch');
-      const current = await tx.device.findFirst({ where: { branchId: branch.id, isHub: true, revokedAt: null } });
+      const { floor, current } = await this.sync.hubSlot(tx, a.tenantId!, branch.id, b.floorId, b.allFloors);
+      if (current && !b.replace && floor) {
+        throw new AppError(HttpStatus.CONFLICT, 'hub_exists', `${floor.name} already has a main device ("${current.name}"). Connect this device to the same Wi-Fi and sign in with your email and PIN, or make this one the main device for ${floor.name} instead.`, { hubName: current.name });
+      }
       if (current && !b.replace) {
         // the first owner device is the main device; later devices join it over the restaurant Wi-Fi with email + PIN
         throw new AppError(HttpStatus.CONFLICT, 'hub_exists', `This restaurant already has a main device ("${current.name}"). Connect this device to the same Wi-Fi as the main device and sign in with your email and PIN. Main device lost or replaced? Remove it in the web console under Devices, then sign in here again with your password.`, { hubName: current.name });
       }
-      await tx.device.updateMany({ where: { branchId: branch.id, isHub: true, revokedAt: null }, data: { isHub: false } });
+      const isPrimary = await this.sync.demoteHubs(tx, branch.id, floor?.id ?? null);
       const dev = await tx.device.create({
-        data: { name: b.name, platform: b.platform, branchId: branch.id, tenantId: a.tenantId!, isHub: true, deviceTokenHash: sha256(token) },
+        data: { name: b.name, platform: b.platform, branchId: branch.id, tenantId: a.tenantId!, isHub: true, deviceTokenHash: sha256(token), floorId: floor?.id ?? null, isPrimary },
       });
       return { dev, branch };
     });
-    Object.assign(audit, { branchId: branch.id, objectType: 'device', objectId: dev.id, after: { name: b.name, platform: b.platform, isHub: true } });
+    Object.assign(audit, { branchId: branch.id, objectType: 'device', objectId: dev.id, after: { name: b.name, platform: b.platform, isHub: true, floorId: dev.floorId } });
     // The public key is not secret: the hub needs it to verify license tokens offline.
     return { deviceId: dev.id, deviceToken: token, branchId: branch.id, branchCode: branch.code, licensePublicKey: loadEnv().LICENSE_PUBLIC_KEY };
   }
@@ -109,7 +117,7 @@ export class SyncController {
   @HttpCode(200)
   @ApiBody(apiBody(DevicesBody))
   async devices(@Headers('x-device-token') token: string | undefined, @Body(zbody(DevicesBody)) b: z.infer<typeof DevicesBody>) {
-    return this.sync.reportDevices(await this.sync.authenticateDevice(token), b.devices);
+    return this.sync.reportDevices(await this.sync.authenticateDevice(token), b.devices, b.addresses);
   }
 
   @Public()

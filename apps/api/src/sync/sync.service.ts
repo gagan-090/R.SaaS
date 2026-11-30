@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomToken, sha256 } from '../common/crypto';
-import { notFound, unauthorized } from '../common/errors';
+import { AppError, forbidden, notFound, unauthorized } from '../common/errors';
+import { HttpStatus } from '@nestjs/common';
 import { loadEnv } from '../config/env';
 import { DbService } from '../db/db.service';
 import { LicenseService } from '../licensing/license.service';
@@ -24,12 +25,22 @@ export interface PushEvent {
   op: string;
   payload: Record<string, unknown>;
   createdAt: string;
+  hlc?: string;
 }
 export type PushResult = { eventId: string; result: 'accepted' | 'duplicate' | 'rejected'; reason?: string };
 
 export interface LanDevice {
   id: string; name: string; platform: string; pairedAt: string; self: boolean;
   user: { id: string; name: string; roles: string[] } | null; signedInAt: string | null; signedIn: boolean;
+}
+
+type Tx = Prisma.TransactionClient;
+const ACTIVE_HUB = { isHub: true, revokedAt: null } as const;
+
+/** Floor code for a floor's own bill / KOT series: G for a ground floor, else F1, F2 … (unique in the branch). */
+export function floorCode(name: string, taken: Set<string>): string {
+  if (/ground/i.test(name) && !taken.has('G')) return 'G';
+  for (let n = 1; ; n++) if (!taken.has(`F${n}`)) return `F${n}`;
 }
 
 export interface DeviceCtx {
@@ -41,6 +52,52 @@ export interface DeviceCtx {
 @Injectable()
 export class SyncService {
   constructor(private db: DbService, private licenses: LicenseService, private inventory: InventoryService) {}
+
+  /**
+   * The branch's primary main device: the one serving every floor (no floor), else the one marked primary, else the
+   * longest-serving floor main device. Only it serves the cloud relay.
+   */
+  async primaryHub(tx: Tx, branchId: string) {
+    const hubs = await tx.device.findMany({ where: { branchId, ...ACTIVE_HUB }, orderBy: { pairedAt: 'asc' } });
+    return hubs.find((h) => !h.floorId) ?? hubs.find((h) => h.isPrimary) ?? hubs[0] ?? null;
+  }
+
+  /**
+   * Makes room for a new main device: the current one of the same floor stops being a main device (no floor = every
+   * main device of the branch). Returns whether the new one is the branch's primary.
+   */
+  async demoteHubs(tx: Tx, branchId: string, floorId: string | null): Promise<boolean> {
+    await tx.device.updateMany({ where: { branchId, ...ACTIVE_HUB, ...(floorId ? { floorId } : {}) }, data: { isHub: false, isPrimary: false, promotion: Prisma.DbNull } });
+    return !floorId || !(await this.primaryHub(tx, branchId));
+  }
+
+  /**
+   * Which main device the owner is setting up. Without the multi_floor_hub feature (or with one floor) it is the main
+   * device of the whole branch, as before. With it and several floors the owner picks a floor (or all floors).
+   */
+  async hubSlot(tx: Tx, tenantId: string, branchId: string, floorId: string | undefined, allFloors: boolean | undefined) {
+    const multi = (await this.licenses.entitlement(tx, tenantId)).features.includes('multi_floor_hub');
+    if (floorId && !multi) throw forbidden('feature_not_in_plan', 'One main device per floor is not in your plan');
+    const floors = await tx.floor.findMany({ where: { branchId, deleted: false }, orderBy: { sortOrder: 'asc' } });
+    const hubs = await tx.device.findMany({ where: { branchId, ...ACTIVE_HUB } });
+    if (!floorId) {
+      if (multi && floors.length > 1 && !allFloors) {
+        throw new AppError(HttpStatus.CONFLICT, 'floor_required', 'Pick the floor this device is the main device for', {
+          floors: floors.map((f) => ({ id: f.id, name: f.name, hubName: hubs.find((h) => h.floorId === f.id)?.name ?? null })),
+          allFloorsHub: hubs.find((h) => !h.floorId)?.name ?? null,
+        });
+      }
+      return { floor: null, current: hubs[0] ?? null };
+    }
+    const floor = floors.find((f) => f.id === floorId);
+    if (!floor) throw notFound('Floor');
+    if (!floor.code) {
+      const code = floorCode(floor.name, new Set(floors.map((f) => f.code).filter((c): c is string => !!c)));
+      await tx.floor.update({ where: { id: floor.id }, data: { code } });
+      floor.code = code;
+    }
+    return { floor, current: hubs.find((h) => h.floorId === floorId) ?? null };
+  }
 
   async authenticateDevice(token: string | undefined): Promise<DeviceCtx> {
     if (!token) throw unauthorized('missing_device_token', 'X-Device-Token header required');
@@ -80,6 +137,7 @@ export class SyncService {
           data: {
             eventId: e.eventId, tenantId: dev.tenantId, branchId: dev.branchId, entity: e.entity, entityId: e.entityId,
             op: e.op, payload: e.payload as Prisma.InputJsonValue, createdAt: new Date(e.createdAt),
+            hlc: e.hlc ?? null, floorId: typeof e.payload?.floorId === 'string' && /^[0-9a-f-]{36}$/.test(e.payload.floorId) ? e.payload.floorId : null,
           },
         });
         out.push({ eventId: e.eventId, result: 'accepted' });
@@ -96,7 +154,7 @@ export class SyncService {
   /** Config changes since the cursor (a global sequence bumped on every insert/update of cloud-owned config). */
   async pull(dev: DeviceCtx, since: bigint) {
     return this.db.tenant(dev.tenantId, async (tx) => {
-      const me = await tx.device.findUnique({ where: { id: dev.deviceId }, select: { promotion: true } });
+      const me = await tx.device.findUnique({ where: { id: dev.deviceId }, select: { promotion: true, floorId: true } });
       const pr = me?.promotion as { requestId: string; lanDeviceId: string; expiresAt: string } | null;
       const promotion = pr && new Date(pr.expiresAt).getTime() > Date.now() ? { requestId: pr.requestId, lanDeviceId: pr.lanDeviceId, expiresAt: pr.expiresAt } : null;
       const gt = { gt: since };
@@ -112,6 +170,18 @@ export class SyncService {
         this.licenses.entitlement(tx, dev.tenantId),
         tx.restaurantTenant.findUniqueOrThrow({ where: { id: dev.tenantId } }),
       ]);
+      // which floors this main device writes for (sent whole on every pull: it changes when a floor gets its own)
+      const [hubs, primary, allFloors] = await Promise.all([
+        tx.device.findMany({ where: { branchId: dev.branchId, ...ACTIVE_HUB }, select: { id: true, name: true, floorId: true } }),
+        this.primaryHub(tx, dev.branchId),
+        tx.floor.findMany({ where: { branchId: dev.branchId }, select: { id: true, name: true, code: true } }),
+      ]);
+      const myFloor = allFloors.find((f) => f.id === me?.floorId);
+      const hub = {
+        deviceId: dev.deviceId, floorId: myFloor?.id ?? null, floorName: myFloor?.name ?? null, floorCode: myFloor?.code ?? null,
+        isPrimary: primary?.id === dev.deviceId,
+        floorHubs: hubs.filter((h) => h.floorId && h.id !== dev.deviceId).map((h) => ({ floorId: h.floorId, name: h.name })),
+      };
       // the highest invoice number this branch has used per financial year, so a new or reinstalled main device
       // continues the series instead of starting again at 000001 (invoice numbers never repeat)
       const counters = await tx.$queryRaw<{ code: string; fy: string; last: number }[]>`
@@ -127,6 +197,7 @@ export class SyncService {
         cursor: cursor.toString(),
         menuVersion: tenant.menuVersion,
         promotion,
+        hub,
         tenant: { id: tenant.id, code: tenant.code, name: tenant.name, gstin: tenant.gstin, address: tenant.address, status: tenant.status, branding: effectiveBranding(tenant.branding, ent.features) },
         licenseToken: ent.token,
         invoiceCounters: counters.map((c) => ({ branchCode: c.code, fy: c.fy, lastNumber: Number(c.last) })),
@@ -136,7 +207,7 @@ export class SyncService {
         users: users
           .filter((u) => u.roles.some((r) => r.branchIds.length === 0 || r.branchIds.includes(dev.branchId)))
           .map((u) => ({
-            id: u.id, name: u.name, email: u.email, status: u.status, pinHash: u.pinHash, seq: u.seq.toString(),
+            id: u.id, name: u.name, email: u.email, status: u.status, pinHash: u.pinHash, seq: u.seq.toString(), assignedFloorId: u.assignedFloorId,
             roles: u.roles.map((r) => ({
               role: r.role, extraPermissions: r.extraPermissions,
               ...(r.role === 'custom' ? { permissions: r.customRole && !r.customRole.deleted && ent.features.includes('roles.custom') ? r.customRole.permissions : [] } : {}),
@@ -167,7 +238,7 @@ export class SyncService {
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return {
-        events: page.map((e) => ({ eventId: e.eventId, entity: e.entity, entityId: e.entityId, op: e.op, payload: e.payload, createdAt: e.createdAt.toISOString() })),
+        events: page.map((e) => ({ eventId: e.eventId, entity: e.entity, entityId: e.entityId, op: e.op, payload: e.payload, createdAt: e.createdAt.toISOString(), hlc: e.hlc })),
         cursor: last ? `${last.receivedAt.toISOString()}|${last.eventId}` : (after ?? null),
         more: rows.length > limit,
       };
@@ -175,9 +246,9 @@ export class SyncService {
   }
 
   /** The hub's report of its Wi-Fi terminals (and who is signed in on each, itself included) for the console. */
-  async reportDevices(dev: DeviceCtx, devices: LanDevice[]) {
+  async reportDevices(dev: DeviceCtx, devices: LanDevice[], addresses?: string[]) {
     await this.db.tenant(dev.tenantId, (tx) =>
-      tx.device.update({ where: { id: dev.deviceId }, data: { lanDevices: devices as unknown as Prisma.InputJsonValue, lanReportedAt: new Date() } }));
+      tx.device.update({ where: { id: dev.deviceId }, data: { lanDevices: devices as unknown as Prisma.InputJsonValue, lanReportedAt: new Date(), ...(addresses ? { lastKnownIps: addresses } : {}) } }));
     return { ok: true };
   }
 
@@ -203,9 +274,12 @@ export class SyncService {
     if (!old || !pr || new Date(pr.expiresAt).getTime() < Date.now()) throw unauthorized('invalid_promotion_code', 'This request to become the main device has expired. Ask again from the console.');
     const token = randomToken(32);
     const { dev, branch } = await this.db.tenant(old.tenantId, async (tx) => {
-      await tx.device.updateMany({ where: { branchId: old.branchId, isHub: true, revokedAt: null }, data: { isHub: false } });
+      // the terminal takes over the old main device's floor (or the whole branch)
+      const isPrimary = await this.demoteHubs(tx, old.branchId, old.floorId);
       await tx.device.update({ where: { id: old.id }, data: { promotion: Prisma.DbNull } });
-      const dev = await tx.device.create({ data: { name: name ?? pr.name ?? 'Main device', platform, branchId: old.branchId, tenantId: old.tenantId, isHub: true, deviceTokenHash: sha256(token) } });
+      const dev = await tx.device.create({
+        data: { name: name ?? pr.name ?? 'Main device', platform, branchId: old.branchId, tenantId: old.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId: old.floorId, isPrimary },
+      });
       return { dev, branch: await tx.branch.findUniqueOrThrow({ where: { id: old.branchId } }) };
     });
     return { deviceId: dev.id, deviceToken: token, branchId: branch.id, branchCode: branch.code, licensePublicKey: loadEnv().LICENSE_PUBLIC_KEY };

@@ -19,7 +19,7 @@ const featureGroups = <(String, List<(String, String)>)>[
   ]),
   ('Growing restaurant', [
     ('floors', 'Multiple floors'), ('multi_cashier', 'More than one cashier'), ('waiter_app', 'Waiter app on Android'),
-    ('lan_hub', 'Pair devices over Wi-Fi'),
+    ('lan_hub', 'Pair devices over Wi-Fi'), ('multi_floor_hub', 'One main device per floor'),
   ]),
   ('Premium', [
     ('franchise', 'Multiple branches'), ('roles.extended', 'Chef, IT admin, auditor roles'), ('kds', 'Kitchen display'),

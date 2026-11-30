@@ -81,8 +81,9 @@ export class RelayService implements OnModuleDestroy {
     const hit = this.hubAuth.get(key);
     if (hit && hit.exp > Date.now()) return hit.ctx;
     const dev = await this.sync.authenticateDevice(token);
-    const d = await this.db.platform((tx) => tx.device.findUnique({ where: { id: dev.deviceId }, select: { isHub: true } }));
-    if (!d?.isHub || !dev.branchId) throw unauthorized('not_main_device', 'Only the main device can serve the relay');
+    // one relay per branch: with a main device per floor only the primary serves it (the others refuse in /pairing/info)
+    const primary = await this.db.tenant(dev.tenantId, (tx) => this.sync.primaryHub(tx, dev.branchId));
+    if (primary?.id !== dev.deviceId) throw unauthorized('not_main_device', 'Only the primary main device can serve the relay');
     const ctx = { deviceId: dev.deviceId, tenantId: dev.tenantId, branchId: dev.branchId };
     this.hubAuth.set(key, { ctx, exp: Date.now() + AUTH_CACHE_MS });
     return ctx;

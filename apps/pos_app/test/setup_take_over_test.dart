@@ -155,6 +155,32 @@ void main() {
     expect(store.value?.isHub, isTrue);
   });
 
+  testWidgets('one main device per floor: the owner picks the floor this device is the main device for', (t) async {
+    final registers = <Map<String, dynamic>>[];
+    http.Response json(int code, Object body) => http.Response(jsonEncode(body), code, headers: {'content-type': 'application/json'});
+    final client = MockClient((r) async {
+      if (r.url.path.endsWith('/auth/login')) return json(200, {'status': 'ok', 'accessToken': 'acc-1'});
+      if (r.url.path.endsWith('/me')) return json(200, {'hasPin': true});
+      final b = jsonDecode(r.body) as Map<String, dynamic>;
+      registers.add(b);
+      if (b['floorId'] == null && b['allFloors'] == null) {
+        return json(409, {'statusCode': 409, 'code': 'floor_required', 'message': 'Pick the floor', 'floors': [
+          {'id': 'f1', 'name': 'Ground floor', 'hubName': 'Cashier PC'}, {'id': 'f2', 'name': 'First floor', 'hubName': null},
+        ]});
+      }
+      return json(201, {'deviceId': 'd2', 'deviceToken': 'cloud-dev-token', 'branchId': 'b1', 'branchCode': 'MG', 'licensePublicKey': 'pk'});
+    });
+    final (store, host) = await open(t, client);
+    expect(find.text('First floor'), findsOneWidget);
+    expect(find.text('Now: Cashier PC'), findsOneWidget);
+    expect(find.text('All floors'), findsOneWidget);
+    await t.tap(find.text('First floor'));
+    await t.pumpAndSettle();
+    expect(registers.last, containsPair('floorId', 'f2'));
+    expect(host.started?.cloudDeviceToken, 'cloud-dev-token');
+    expect(store.value?.isHub, isTrue);
+  });
+
   testWidgets('the owner picks this Wi-Fi terminal in the console: it claims the main-device role by itself and switches over', (t) async {
     final claims = <Map<String, dynamic>>[];
     final cloud = MockClient((r) async {

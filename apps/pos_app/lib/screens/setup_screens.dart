@@ -8,7 +8,9 @@ import 'package:http/http.dart' as http;
 import 'package:rsaas_ui_kit/rsaas_ui_kit.dart';
 
 import '../hub/hub_api.dart';
+import '../hub/device_network.dart';
 import '../hub/hub_mode.dart';
+import '../hub/pinning.dart' show ProbedHub;
 import 'admin_screens.dart' show planProvider;
 import 'owner_console.dart' show canOpenOwnerConsole;
 import '../state/app_state.dart';
@@ -17,7 +19,8 @@ import '../ui/media.dart';
 import '../ui/shell.dart';
 
 /// Finds the main device on this Wi-Fi and joins it with email + PIN: overridable so tests do not open sockets.
-typedef JoinHubFn = Future<JoinedHub?> Function({required String email, required String pin, required String deviceName, required String platform, String? host});
+typedef JoinHubFn = Future<JoinedHub?> Function({required String email, required String pin, required String deviceName, required String platform, String? host,
+    Future<ProbedHub?> Function(List<ProbedHub> hubs)? choose});
 final joinHubFnProvider = Provider<JoinHubFn>((ref) => findAndJoinHub);
 
 /// Pairs with a hub using a one-time code (kept for older hubs and support; the setup screen uses email + PIN).
@@ -101,7 +104,10 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
       _status = 'Looking for your restaurant\'s main device on this Wi-Fi…';
     });
     try {
-      final joined = await ref.read(joinHubFnProvider)(email: email, pin: secret, deviceName: _deviceName, platform: _platform, host: _showAddress ? _hubAddress.text : null);
+      final joined = await ref.read(joinHubFnProvider)(email: email, pin: secret, deviceName: _deviceName, platform: _platform, host: _showAddress ? _hubAddress.text : null,
+          choose: (hubs) => _pick<ProbedHub>('Which floor is this device for?', [
+                for (final h in hubs) (h, '${h.info['floorName'] ?? h.info['hubName'] ?? h.host}', 'Main device: ${h.info['hubName'] ?? h.host}'),
+              ]));
       if (joined == null) {
         setState(() {
           _showAddress = true;
@@ -138,6 +144,7 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
     final base = _cloud.text.trim().replaceAll(RegExp(r'/$'), '');
     final client = ref.read(setupHttpClientProvider);
     String? hubName;
+    List<dynamic>? floorOffer;
     Future<Map<String, dynamic>> call(String method, String path, {Object? body, String? bearer}) async {
       final http.Response r;
       try {
@@ -155,6 +162,7 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
       }
       final j = r.body.isEmpty ? <String, dynamic>{} : jsonDecode(r.body) as Map<String, dynamic>;
       if (j['hubName'] is String) hubName = j['hubName'] as String;
+      if (j['floors'] is List) floorOffer = j['floors'] as List;
       if (r.statusCode >= 400) throw HubApiException(r.statusCode, '${j['code']}', '${j['message']}');
       return j;
     }
@@ -196,9 +204,25 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
         if (pin != _newPinAgain.text.trim()) throw HubApiException(400, 'pin', 'The two PINs do not match');
         await call('PUT', '/me/pin', body: {'pin': pin}, bearer: access);
       }
-      final Map<String, dynamic> reg;
+      Map<String, dynamic> reg;
+      var floor = <String, Object>{};
       try {
-        reg = await post('/devices/register-hub', {'name': _deviceName, 'platform': _platform, if (replace) 'replace': true}, bearer: access);
+        try {
+          reg = await post('/devices/register-hub', {'name': _deviceName, 'platform': _platform, if (replace) 'replace': true}, bearer: access);
+        } on HubApiException catch (e) {
+          // one main device per floor (plan feature): the owner picks the floor this device serves
+          if (e.code != 'floor_required' || floorOffer == null) rethrow;
+          setState(() => _busy = false); // no spinner behind the list
+          final pick = await _pick<String>('This device is the main device for…', [
+            for (final f in floorOffer!.cast<Map>())
+              ('${f['id']}', '${f['name']}', f['hubName'] == null ? 'No main device yet' : 'Now: ${f['hubName']}'),
+            ('*', 'All floors', 'One main device for the whole restaurant'),
+          ]);
+          if (pick == null) return;
+          setState(() => _busy = true);
+          floor = pick == '*' ? {'allFloors': true} : {'floorId': pick};
+          reg = await post('/devices/register-hub', {'name': _deviceName, 'platform': _platform, if (replace) 'replace': true, ...floor}, bearer: access);
+        }
       } on HubApiException catch (e) {
         if (e.code != 'hub_exists') rethrow;
         // the restaurant already has a main device: the owner picks — this device takes over, or it joins that one
@@ -226,6 +250,19 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  /// A list to pick one from (floors); null when closed.
+  Future<T?> _pick<T>(String title, List<(T, String, String)> options) => showDialog<T>(
+        context: context,
+        builder: (c) => HPDialog(
+          title: title,
+          actions: [SecondaryButton(label: 'Cancel', onPressed: () => Navigator.pop(c))],
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            for (final (i, (value, label, hint)) in options.indexed)
+              ListTile(key: Key('pick-$i'), title: Text(label), subtitle: Text(hint), onTap: () => Navigator.pop(c, value)),
+          ]),
+        ),
+      );
 
   /// Make this device the main device in place of [_existingHub] (signed in already: no second password).
   Future<void> _takeOver() async {
@@ -407,6 +444,61 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
 }
 
 /// The restaurant already has a main device: this device takes over (reinstalled / new phone), or joins it with the PIN.
+/// Android main device: battery saving can still stop the app after a while with the screen off. Shown until the
+/// owner allows it to run without battery limits.
+class _KeepRunningCard extends StatefulWidget {
+  const _KeepRunningCard();
+  @override
+  State<_KeepRunningCard> createState() => _KeepRunningCardState();
+}
+
+class _KeepRunningCardState extends State<_KeepRunningCard> with WidgetsBindingObserver {
+  bool _limited = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _check();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState s) {
+    if (s == AppLifecycleState.resumed) _check(); // back from the battery settings
+  }
+
+  Future<void> _check() async {
+    final limited = await batteryLimited();
+    if (mounted && limited != _limited) setState(() => _limited = limited);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_limited) return const SizedBox.shrink();
+    final p = context.hp;
+    return Card(
+      key: const Key('keep-running'),
+      child: Padding(
+        padding: const EdgeInsets.all(HPSpace.lg),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Keep the main device running', style: HPType.titleCard(p.text)),
+          const SizedBox(height: HPSpace.xs),
+          Text('Battery saving can stop BhojMitra with the screen off, and then no other device can take orders. Choose BhojMitra → '
+              'Don\'t optimise (or Unrestricted). Also give this device a fixed address on the router (DHCP reservation).', style: HPType.body(p.muted)),
+          const SizedBox(height: HPSpace.md),
+          SecondaryButton(label: 'Open battery settings', icon: Icons.battery_charging_full_rounded, onPressed: openBatterySettings),
+        ]),
+      ),
+    );
+  }
+}
+
 class _HubExistsChoice extends StatelessWidget {
   const _HubExistsChoice({required this.hubName, required this.busy, required this.onTakeOver, required this.onJoin});
   final String hubName;
@@ -480,6 +572,7 @@ class _HubStatusScreenState extends ConsumerState<HubStatusScreen> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 560),
               child: ListView(padding: const EdgeInsets.all(HPSpace.lg), children: [
+                if (pairing != null) const _KeepRunningCard(),
                 if (pairing != null)
                   Card(
                     key: const Key('add-device-help'),

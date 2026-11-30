@@ -20,3 +20,9 @@ Future<bool> useWifi(bool on) => _call('useWifi', on);
 /// Main device on Android: a foreground service with Wi-Fi and CPU locks, so other devices still reach it while the
 /// screen is off or another app is open.
 Future<bool> keepHubRunning(bool on) => _call('keepHubRunning', on);
+
+/// Android battery saving may still stop this app (main device); true = it is limited.
+Future<bool> batteryLimited() => _call('batteryLimited', true);
+
+/// Opens the system list where BhojMitra can be set to run without battery limits.
+Future<bool> openBatterySettings() => _call('batterySettings', true);

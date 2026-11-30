@@ -102,6 +102,14 @@ the hub long-polls `POST /relay/hub/poll` with its cloud token, the API queues d
 answers via `POST /relay/hub/reply`; live events are long-polled from `/relay/b/<branchId>/events`. Joining with
 email + PIN is not relayed. The queue is in memory (one API instance).
 
+## One main device per floor (plan feature multi_floor_hub)
+Each floor can have its own main device; it is the only writer for its floor's tables and orders and works offline for
+that floor. A main device without a floor serves every floor that has no main device of its own. The cloud tells each
+main device its floor, floor code and the other floors' main devices on every pull. Other floors' orders reach it
+read-only through the cloud history pull; writing them is refused (`other_floor`). Bills and KOTs use the floor code
+(`007B-F1/…`, `F1-12`). Events carry a hybrid logical clock. Phones find main devices by UDP announcement (port 8444)
+or the Wi-Fi scan and join their usual floor's one. Only the primary main device serves the cloud relay.
+
 ## Hub off / failure cases
 
 Build Spec §10 lists the failure cases. If the hub is switched off, other devices show "Kitchen hub offline" and stop taking orders, so there is never a second writer. If the internet is down but Wi-Fi is up, everything keeps working and the outbox drains when the connection returns. Clients retry with the same idempotency keys.

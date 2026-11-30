@@ -148,6 +148,7 @@ class KotPrintLine {
 Receipt kotReceipt({
   required int width,
   required int kotNo,
+  String? series, // a floor's own KOT series (G, F1 …)
   required String where,
   String? waiter,
   required String time,
@@ -156,7 +157,7 @@ Receipt kotReceipt({
 }) {
   final b = ReceiptBuilder(width);
   if (reprint) b.center('*** REPRINT ***', bold: true);
-  b.center('KOT #$kotNo', bold: true, big: true);
+  b.center('KOT #${series == null ? '' : '$series-'}$kotNo', bold: true, big: true);
   b.center(where, bold: true, big: true);
   b.pair('Waiter: ${waiter ?? '-'}', time);
   b.rule();

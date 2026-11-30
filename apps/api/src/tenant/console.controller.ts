@@ -2,7 +2,6 @@ import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, P
 import { ApiBearerAuth, ApiBody, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { z } from 'zod';
-import { Prisma } from '@prisma/client';
 import type { Actor, AuditDetails } from '../common/actor';
 import { AuditCtx, CurrentActor } from '../common/actor';
 import { Audited, AuthenticatedOnly, Public, RequirePermissions, RequiresFeature } from '../common/decorators';
@@ -13,6 +12,7 @@ import { apiBody, zbody, ZodPipe } from '../common/validation';
 import { hashPassword } from '../auth/auth.service';
 import { DbService, Tx } from '../db/db.service';
 import { LicenseService } from '../licensing/license.service';
+import { SyncService } from '../sync/sync.service';
 import { BrandingBody, DEFAULT_BRANDING, decodeImage, effectiveBranding, ImageBody } from './branding';
 
 const Pin = z.string().superRefine((p, ctx) => {
@@ -41,7 +41,7 @@ const istDayKey = (d: Date) => new Date(d.getTime() + IST_MS).toISOString().slic
 @ApiBearerAuth()
 @Controller()
 export class ConsoleController {
-  constructor(private db: DbService, private licenses: LicenseService) {}
+  constructor(private db: DbService, private licenses: LicenseService, private sync: SyncService) {}
 
   private t<T>(a: Actor, fn: (tx: Tx) => Promise<T>) {
     if (!a.tenantId) throw forbidden('tenant_only', 'Restaurant account required');
@@ -453,8 +453,9 @@ export class ConsoleController {
         const d = await tx.device.findUnique({ where: { id } });
         if (!d || d.revokedAt) throw notFound('Device');
         if (d.isHub) throw conflict('already_hub', `${d.name} is already the main device`);
-        await tx.device.updateMany({ where: { branchId: d.branchId, isHub: true, revokedAt: null }, data: { isHub: false, promotion: Prisma.DbNull } });
-        await tx.device.update({ where: { id }, data: { isHub: true } });
+        // it takes back its own floor (or the whole branch)
+        const isPrimary = await this.sync.demoteHubs(tx, d.branchId, d.floorId);
+        await tx.device.update({ where: { id }, data: { isHub: true, isPrimary } });
         Object.assign(audit, { branchId: d.branchId, objectType: 'device', objectId: id, after: { isHub: true } });
         return { id, status: 'done', name: d.name };
       }

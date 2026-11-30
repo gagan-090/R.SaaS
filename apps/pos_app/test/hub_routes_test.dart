@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:rsaas_pos/hub/hub_api.dart';
+import 'package:rsaas_pos/hub/pinning.dart' show ProbedHub;
 import 'package:rsaas_pos/state/app_state.dart';
 
 const lan1 = 'https://192.168.1.5:8443/hub/v1';
@@ -219,6 +220,38 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     await expectLater(api.state(), throwsA(isA<HubApiException>().having((e) => e.message, 'message', contains('join it again'))));
     expect(api.activeUrl, isNull);
+  });
+
+  group('joining when several main devices answer (one per floor)', () {
+    ProbedHub hub(String host, String floor, {String restaurant = 'Demo'}) =>
+        (host: host, port: 8443, fingerprint: 'FP-$host', info: <String, dynamic>{'floorId': floor, 'floorName': 'Floor $floor', 'restaurant': restaurant});
+    final hubs = [hub('10.0.0.2', 'f1'), hub('10.0.0.3', 'f2'), hub('10.0.0.9', 'x', restaurant: 'Next door')];
+
+    Future<(JoinedHub?, List<String>)> join({String? usual, Future<ProbedHub?> Function(List<ProbedHub>)? choose}) async {
+      final calls = <String>[];
+      final j = await findAndJoinHub(email: 'ravi@demo.test', pin: '1234', deviceName: 'Phone', platform: 'android', choose: choose, scan: () async => hubs,
+          clientFor: (fp) => MockClient((r) async {
+                final b = jsonDecode(r.body) as Map;
+                calls.add('${r.url.host}${b['preview'] == true ? ' preview' : ''}');
+                if (r.url.host == '10.0.0.9') return json({'code': 'invalid_credentials', 'message': 'Wrong email or PIN'}, 401);
+                if (b['preview'] == true) return json({'user': {'id': 'u1', 'name': 'Ravi', 'assignedFloorId': usual}});
+                return json({'deviceId': 'd1', 'deviceToken': 'tok-${r.url.host}', 'user': {'name': 'Ravi'}}, 201);
+              }));
+      return (j, calls);
+    }
+
+    test('the person\'s usual floor is joined; another restaurant\'s main device is never joined', () async {
+      final (j, calls) = await join(usual: 'f2');
+      expect(j!.baseUrl, 'https://10.0.0.3:8443/hub/v1');
+      expect(j.fingerprint, 'FP-10.0.0.3');
+      expect(calls, ['10.0.0.2 preview', '10.0.0.3 preview', '10.0.0.9 preview', '10.0.0.3']);
+    });
+
+    test('no usual floor: the person picks it; closing the list joins nothing', () async {
+      final (j, _) = await join(choose: (l) async => l.firstWhere((h) => h.info['floorId'] == 'f1'));
+      expect(j!.deviceToken, 'tok-10.0.0.2');
+      await expectLater(join(choose: (_) async => null), throwsA(isA<HubApiException>().having((e) => e.code, 'code', 'cancelled')));
+    });
   });
 
   test('one address and no relay: requests go straight to it, as before', () async {

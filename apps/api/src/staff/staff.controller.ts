@@ -9,6 +9,7 @@ import { Audited, Public, RequirePermissions, RequiresFeature } from '../common/
 import { loadUserActor } from '../common/guards';
 import { SyncService } from '../sync/sync.service';
 import { badRequest, conflict, forbidden, notFound } from '../common/errors';
+import type { Prisma } from '@prisma/client';
 import {
   EXTENDED_ROLES, RESTAURANT_PERMISSIONS, ROLE_PERMISSIONS, limitToPlan, type RestaurantRoleName,
 } from '../common/permissions';
@@ -42,6 +43,7 @@ export const StaffBody = z
     webAccess: z.boolean().default(false),
     canDiscount: z.boolean().default(false), // cashier extra permission
     password: z.string().min(8).max(200).optional(), // optional console password (admins / auditors)
+    assignedFloorId: z.string().uuid().nullable().optional(), // usual floor (one main device per floor)
   })
   .refine((b) => !!b.pin || b.sendInvite, { message: 'Set a PIN now or send an invite so they choose one', path: ['pin'] })
   .refine((b) => b.role !== 'custom' || !!b.customRoleId, { message: 'Choose the custom role', path: ['customRoleId'] });
@@ -72,6 +74,7 @@ const StaffPatch = z.object({
   status: z.enum(['active', 'disabled']).optional(),
   webAccess: z.boolean().optional(),
   canDiscount: z.boolean().optional(),
+  assignedFloorId: z.string().uuid().nullable().optional(),
 });
 
 const RoleBody = z.object({
@@ -171,7 +174,7 @@ export class StaffController {
           id: u.id, name: u.name, email: u.email, phone: u.phone, status: u.status, hasPin: !!u.pinHash, pinSetAt: u.pinSetAt,
           webAccess: u.webAccess, locked: !!u.lockedUntil && u.lockedUntil > new Date(), createdAt: u.createdAt,
           role: r?.role ?? null, customRoleId: r?.customRoleId ?? null, customRoleName: r?.customRole?.name ?? null,
-          canDiscount: u.roles.some((x) => x.extraPermissions.includes('discount.apply')),
+          canDiscount: u.roles.some((x) => x.extraPermissions.includes('discount.apply')), assignedFloorId: u.assignedFloorId,
         };
       }),
     );
@@ -192,6 +195,13 @@ export class StaffController {
     });
   }
 
+  /** A floor of this restaurant (RLS scopes the lookup), or null. */
+  private async floorOf(tx: Prisma.TransactionClient, id: string | null | undefined) {
+    if (!id) return null;
+    if (!(await tx.floor.findFirst({ where: { id, deleted: false } }))) throw notFound('Floor');
+    return id;
+  }
+
   @RequirePermissions('staff.manage')
   @Audited('staff.created')
   @Post('staff')
@@ -208,7 +218,7 @@ export class StaffController {
       const u = await tx.user.create({
         data: {
           tenantId: a.tenantId!, name: b.name, email: b.email, phone: b.phone, status: b.status, webAccess: b.webAccess,
-          passwordHash, pinHash, pinSetAt: pinHash ? new Date() : null,
+          passwordHash, pinHash, pinSetAt: pinHash ? new Date() : null, assignedFloorId: await this.floorOf(tx, b.assignedFloorId),
           roles: {
             create: {
               tenantId: a.tenantId!, role: b.role, branchIds: [], customRoleId: cr?.id ?? null,
@@ -278,6 +288,7 @@ export class StaffController {
         where: { id },
         data: {
           name: b.name, email: b.email, phone: b.phone, status: b.status, webAccess: b.webAccess,
+          ...(b.assignedFloorId !== undefined ? { assignedFloorId: await this.floorOf(tx, b.assignedFloorId) } : {}),
           ...(pinHash ? { pinHash, pinSetAt: new Date(), failedLoginCount: 0, lockedUntil: null } : {}),
         },
       });
@@ -296,7 +307,7 @@ export class StaffController {
         // signed out of the web everywhere at once; hubs drop them on the next config pull
         await this.db.platform((p) => p.refreshToken.updateMany({ where: { subjectType: 'user', subjectId: id, revokedAt: null }, data: { revokedAt: new Date() } }));
       }
-      const pick = (u: typeof after) => ({ name: u.name, email: u.email, phone: u.phone, status: u.status, webAccess: u.webAccess });
+      const pick = (u: typeof after) => ({ name: u.name, email: u.email, phone: u.phone, status: u.status, webAccess: u.webAccess, assignedFloorId: u.assignedFloorId });
       return {
         before: { ...pick(before), role: role?.role, customRole: role?.customRole?.name ?? null },
         after: { ...pick(after), role: b.role ?? role?.role, pinChanged: !!pinHash },

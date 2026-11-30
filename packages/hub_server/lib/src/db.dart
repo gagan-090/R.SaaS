@@ -121,6 +121,16 @@ const _schemaV6 = <String>[
   "DELETE FROM meta WHERE key = 'config_cursor'",
 ];
 
+/// v7: one main device per floor (plan feature multi_floor_hub). An order belongs to one floor (only that floor's main
+/// device changes it); KOT numbers count per floor series; every outbox event carries its hybrid logical clock; a
+/// person's usual floor.
+const _schemaV7 = <String>[
+  'ALTER TABLE orders ADD COLUMN floor_id TEXT',
+  'ALTER TABLE kitchen_tickets ADD COLUMN series TEXT',
+  'ALTER TABLE sync_outbox ADD COLUMN hlc TEXT',
+  'ALTER TABLE users ADD COLUMN assigned_floor_id TEXT',
+];
+
 /// drift database without code generation: the schema is plain SQL above and queries go through
 /// [query]/[execute]. drift provides the executor, transactions (nested = savepoints) and migrations.
 class HubDatabase extends GeneratedDatabase {
@@ -136,12 +146,12 @@ class HubDatabase extends GeneratedDatabase {
   Iterable<DatabaseSchemaEntity> get allSchemaEntities => const [];
 
   @override
-  int get schemaVersion => 6;
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
         onCreate: (m) async {
-          for (final s in [..._schemaV1, ..._schemaV2, ..._schemaV3, ..._schemaV4, ..._schemaV5, ..._schemaV6]) {
+          for (final s in [..._schemaV1, ..._schemaV2, ..._schemaV3, ..._schemaV4, ..._schemaV5, ..._schemaV6, ..._schemaV7]) {
             await customStatement(s);
           }
         },
@@ -168,6 +178,11 @@ class HubDatabase extends GeneratedDatabase {
           }
           if (from < 6) {
             for (final s in _schemaV6) {
+              await customStatement(s);
+            }
+          }
+          if (from < 7) {
+            for (final s in _schemaV7) {
               await customStatement(s);
             }
           }

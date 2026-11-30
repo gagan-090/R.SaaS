@@ -38,6 +38,63 @@ String uuidv7([DateTime? now]) {
   return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
 }
 
+/// Hybrid logical clock (multi-floor sync): `<UTC time to the ms>-<4-digit counter>-<node>`, e.g.
+/// `2026-11-30T10:31:22.120Z-0003-9f2c41ab`. Never goes backwards on one main device, moves past every clock it has
+/// seen from others, and sorting the strings sorts the events (ties broken by node).
+class Hlc {
+  Hlc(this.node, {DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
+  final String node;
+  final DateTime Function() _clock;
+  int _ms = 0;
+  int _c = 0;
+
+  static final _re = RegExp(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)-(\d{4})-');
+
+  static ({int ms, int c})? parse(String s) {
+    final m = _re.firstMatch(s);
+    if (m == null) return null;
+    return (ms: DateTime.parse(m[1]!).millisecondsSinceEpoch, c: int.parse(m[2]!));
+  }
+
+  String _format() {
+    if (_c > 9999) {
+      _ms++;
+      _c = 0;
+    }
+    return '${DateTime.fromMillisecondsSinceEpoch(_ms, isUtc: true).toIso8601String()}-${_c.toString().padLeft(4, '0')}-$node';
+  }
+
+  /// The clock of a new local event.
+  String now() {
+    final p = _clock().millisecondsSinceEpoch;
+    if (p > _ms) {
+      _ms = p;
+      _c = 0;
+    } else {
+      _c++;
+    }
+    return _format();
+  }
+
+  /// Another main device's event arrived: later local events sort after it.
+  void receive(String remote) {
+    final r = parse(remote);
+    if (r == null) return;
+    final p = _clock().millisecondsSinceEpoch;
+    final m = [p, _ms, r.ms].reduce(max);
+    if (m == _ms && m == r.ms) {
+      _c = max(_c, r.c) + 1;
+    } else if (m == _ms) {
+      _c++;
+    } else if (m == r.ms) {
+      _c = r.c + 1;
+    } else {
+      _c = 0;
+    }
+    _ms = m;
+  }
+}
+
 String sha256Hex(String s) => sha256.convert(utf8.encode(s)).toString();
 
 String randomToken([int bytes = 32]) => base64Url.encode(List<int>.generate(bytes, (_) => _rng.nextInt(256))).replaceAll('=', '');

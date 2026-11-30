@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+import 'package:rsaas_hub/rsaas_hub.dart' show listenForHubs;
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -19,7 +20,7 @@ http.Client pinnedHttpClient(String? fingerprint) => IOClient(_pinned(fingerprin
 
 WebSocketChannel connectPinnedWebSocket(Uri uri, String? fingerprint) =>
     // the ping notices a connection that died silently (Wi-Fi switched), which otherwise looks alive for minutes
-    IOWebSocketChannel.connect(uri, customClient: _pinned(fingerprint), pingInterval: const Duration(seconds: 15));
+    IOWebSocketChannel.connect(uri, customClient: _pinned(fingerprint), pingInterval: const Duration(seconds: 5));
 
 /// A main device answering on the restaurant Wi-Fi: its address, the certificate fingerprint it presented (pinned for
 /// everything after), and its /pairing/info (restaurant name, hub name, branch).
@@ -59,6 +60,8 @@ Future<List<ProbedHub>> probeHubs({String? onlyHost, int port = 8443, Duration t
       }
     }
   }
+  // main devices also announce themselves (UDP broadcast): heard while the scan runs, probed after it
+  final announced = onlyHost == null && scan ? listenForHubs() : Future.value(const <Map<String, Object?>>[]);
   final found = <ProbedHub>[];
   Future<void> probe(String h) async {
     if (onlyHost == null) {
@@ -94,6 +97,10 @@ Future<List<ProbedHub>> probeHubs({String? onlyHost, int port = 8443, Duration t
 
   for (var i = 0; i < hosts.length; i += 64) {
     await Future.wait(hosts.sublist(i, math.min(i + 64, hosts.length)).map(probe));
+  }
+  for (final a in await announced) {
+    final ip = '${a['ip']}';
+    if ((a['port'] ?? port) == port && !found.any((f) => f.host == ip)) await probe(ip);
   }
   if (found.isEmpty && onlyHost != null) {
     await Future<void>.delayed(const Duration(seconds: 1));

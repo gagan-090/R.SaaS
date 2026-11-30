@@ -321,6 +321,7 @@ model User {
   pinSetAt         DateTime?            @map("pin_set_at") @db.Timestamptz(3)
   failedLoginCount Int                  @default(0) @map("failed_login_count")
   lockedUntil      DateTime?            @map("locked_until") @db.Timestamptz(3)
+  assignedFloorId  String?              @map("assigned_floor_id") @db.Uuid // usual floor (several main devices)
   seq              BigInt               @default(0)
   createdAt        DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt        DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -407,6 +408,9 @@ model Device {
   lanDevices      Json?          @map("lan_devices") // reported by the hub: its Wi-Fi terminals and who is signed in
   lanReportedAt   DateTime?      @map("lan_reported_at") @db.Timestamptz(3)
   promotion       Json? // console asked this hub to hand the main-device role to one of its Wi-Fi terminals
+  floorId         String?        @map("floor_id") @db.Uuid // main device of this floor only (null = the whole branch)
+  isPrimary       Boolean        @default(false) @map("is_primary") // the branch's primary main device (serves the relay)
+  lastKnownIps    String[]       @default([]) @map("last_known_ips") // reported by the main device itself
 
   @@index([tenantId, branchId])
   @@map("devices")
@@ -424,6 +428,7 @@ model Floor {
   height        Int     @default(800)
   backgroundImage String? @map("background_image")
   layoutVersion Int     @default(1) @map("layout_version") // optimistic lock for the floor editor
+  code          String? // bill / KOT series of this floor's own main device, e.g. F1
   seq           BigInt  @default(0)
   deleted       Boolean @default(false)
   tables        Table[]
@@ -744,6 +749,8 @@ model SyncEvent {
   payload    Json
   createdAt  DateTime @map("created_at") @db.Timestamptz(3) // when the hub created it
   receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+  hlc        String? // hybrid logical clock of the event on the main device that wrote it
+  floorId    String?  @map("floor_id") @db.Uuid
 
   @@index([tenantId, branchId])
   @@map("sync_events")

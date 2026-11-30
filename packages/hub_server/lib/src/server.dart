@@ -91,8 +91,12 @@ class HubServer {
     // also the discovery probe: a new device on the Wi-Fi scans for this and shows which restaurant it found
     r.get('/pairing/info', (Request q) async {
       final tenant = jsonDecode(await hub.db.getMeta('tenant') ?? '{}') as Map;
-      return _json({'app': 'bhojmitra-hub', 'hubName': hubName, 'restaurant': tenant['name'], 'branchId': hub.config.branchId, 'branchCode': hub.config.branchCode, 'certFingerprint': certFingerprint,
-        'addresses': await addresses?.call() ?? const <String>[], 'cloudUrl': cloudUrl});
+      final h = await hub.hubInfo();
+      return _json({'app': 'bhojmitra-hub', 'hubName': hubName, 'restaurant': tenant['name'], 'restaurantId': tenant['id'], 'branchId': hub.config.branchId,
+        'branchCode': hub.config.branchCode, 'certFingerprint': certFingerprint, 'addresses': await addresses?.call() ?? const <String>[],
+        'hubId': h['deviceId'], 'floorId': h['floorId'], 'floorName': h['floorName'],
+        // one cloud relay per branch: only the primary main device offers it
+        'cloudUrl': h['isPrimary'] == false ? null : cloudUrl});
     });
     // the relay asks whether a device token is one of this hub's devices before it sends live events to it
     r.get('/whoami', (Request q) async {
@@ -110,7 +114,9 @@ class HubServer {
       // a 4-digit PIN must not be guessable from the internet: a device joins once on the main device's Wi-Fi
       if (q.headers[relayHeader] != null) throw HubError(403, 'not_relayed', 'Join the main device once on its Wi-Fi');
       final b = await _body(q);
-      return _json(await hub.claimWithStaff('${b['email'] ?? ''}', '${b['pin'] ?? ''}', '${b['deviceName'] ?? 'Device'}', '${b['platform'] ?? ''}'), 201);
+      final preview = b['preview'] == true;
+      return _json(await hub.claimWithStaff('${b['email'] ?? ''}', '${b['pin'] ?? ''}', '${b['deviceName'] ?? 'Device'}', '${b['platform'] ?? ''}', preview: preview),
+          preview ? 200 : 201);
     });
 
     // ---- session

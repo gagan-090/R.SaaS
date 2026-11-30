@@ -502,7 +502,11 @@ class JoinedHub {
 /// Finds the restaurant's main device on this Wi-Fi and joins it with the person's email + POS PIN (no pairing code,
 /// no internet needed). Returns null when no main device answered; throws [HubApiException] when one refused.
 /// [host] = an address typed in by hand ("192.168.1.20" or "192.168.1.20:8443") instead of scanning.
-Future<JoinedHub?> findAndJoinHub({required String email, required String pin, required String deviceName, required String platform, String? host}) async {
+/// Several main devices of the restaurant answer (one per floor): the person's usual floor is joined, else [choose] asks.
+Future<JoinedHub?> findAndJoinHub({required String email, required String pin, required String deviceName, required String platform, String? host,
+    Future<ProbedHub?> Function(List<ProbedHub> hubs)? choose, @visibleForTesting Future<List<ProbedHub>> Function()? scan,
+    @visibleForTesting http.Client Function(String? fingerprint)? clientFor}) async {
+  final client = clientFor ?? pinnedHttpClient;
   String? only;
   var port = 8443;
   if (host != null && host.trim().isNotEmpty) {
@@ -511,13 +515,13 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
     if (parts.length > 1) port = int.tryParse(parts[1]) ?? 8443;
   }
   Object? why;
-  await useWifi(false);
-  var hubs = await probeHubs(onlyHost: only, port: port, onError: (e) => why = e);
-  if (hubs.isEmpty && await useWifi(true)) {
+  if (scan == null) await useWifi(false);
+  var hubs = scan != null ? await scan() : await probeHubs(onlyHost: only, port: port, onError: (e) => why = e);
+  if (hubs.isEmpty && scan == null && await useWifi(true)) {
     hubs = await probeHubs(onlyHost: only, port: port, onError: (e) => why = e);
     if (hubs.isEmpty) await useWifi(false);
   }
-  if (hubs.isEmpty && only == null && !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+  if (hubs.isEmpty && scan == null && only == null && !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
     // iPhone: the first scan only brings up the "Local Network" prompt; scan again once it is answered
     await Future<void>.delayed(const Duration(seconds: 2));
     hubs = await probeHubs(port: port);
@@ -528,9 +532,37 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
     throw HubApiException(0, 'hub_unreachable', unreachableHint(only, port, why));
   }
   HubApiException? last;
+  if (hubs.length > 1) {
+    // whose email + PIN is it, and which floor do they work on? (nothing is added on the main devices yet)
+    final mine = <ProbedHub>[];
+    String? usual;
+    for (final h in hubs) {
+      final res = await client(h.fingerprint).post(Uri.parse('https://${h.host}:${h.port}/hub/v1/pairing/staff-claim'),
+          headers: {'content-type': 'application/json'}, body: jsonEncode({'email': email.trim(), 'pin': pin, 'preview': true, 'deviceName': deviceName, 'platform': platform}));
+      final body = res.body.isEmpty ? const {} : jsonDecode(res.body) as Map;
+      if (res.statusCode == 201) {
+        // an older main device has no preview and joined at once
+        return JoinedHub(baseUrl: 'https://${h.host}:${h.port}/hub/v1', deviceToken: body['deviceToken'] as String, fingerprint: h.fingerprint,
+            restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?);
+      }
+      if (res.statusCode == 200) {
+        mine.add(h);
+        usual ??= (body['user'] as Map?)?['assignedFloorId'] as String?;
+      } else {
+        last = HubApiException(res.statusCode, '${body['code']}', '${body['message'] ?? 'Could not join the main device'}');
+        if (last.code != 'invalid_credentials') throw last;
+      }
+    }
+    if (mine.isEmpty) throw last!;
+    final pick = mine.length == 1
+        ? mine.single
+        : mine.where((h) => usual != null && h.info['floorId'] == usual).firstOrNull ?? (choose == null ? mine.first : await choose(mine));
+    if (pick == null) throw HubApiException(0, 'cancelled', 'Pick the floor this device works on');
+    hubs = [pick];
+  }
   for (final h in hubs) {
     final base = 'https://${h.host}:${h.port}/hub/v1';
-    final res = await pinnedHttpClient(h.fingerprint).post(Uri.parse('$base/pairing/staff-claim'),
+    final res = await client(h.fingerprint).post(Uri.parse('$base/pairing/staff-claim'),
         headers: {'content-type': 'application/json'}, body: jsonEncode({'email': email.trim(), 'pin': pin, 'deviceName': deviceName, 'platform': platform}));
     final body = res.body.isEmpty ? const {} : jsonDecode(res.body) as Map;
     if (res.statusCode == 201) {

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
@@ -22,6 +23,7 @@ class HubHost {
   HubServer? _server;
   SyncWorker? _worker;
   RelayClient? _relay;
+  HubAnnouncer? _announcer;
   PairingPayload? pairing;
   String? localDeviceToken;
   String? fingerprint;
@@ -45,7 +47,7 @@ class HubHost {
     }
     fingerprint = tls.fingerprint;
     final cloud = CloudClient(c.cloudUrl, c.cloudDeviceToken);
-    _worker = SyncWorker(_db!, _hub!, cloud);
+    _worker = SyncWorker(_db!, _hub!, cloud, addresses: addresses);
     // First start: wait for the menu, staff and license. After that never wait for the internet: the device opens at
     // once with what it has (billing works offline) and the sync worker pulls changes and bill history in the background.
     if (await _db!.getMeta('config_cursor') == null) {
@@ -63,6 +65,14 @@ class HubHost {
     _worker!.start();
     // devices on another floor / router / ISP reach this hub through the cloud (needs internet on both sides)
     _relay = RelayClient(c.cloudUrl, c.cloudDeviceToken, _server!.handler, events: _hub!.events, branchId: c.branchId)..start();
+    // devices on this Wi-Fi find this main device (and its floor) without scanning every address
+    final hub = _hub!, db = _db!;
+    _announcer = HubAnnouncer(() async {
+      final h = await hub.hubInfo();
+      final tenant = jsonDecode(await db.getMeta('tenant') ?? '{}') as Map;
+      return {'restaurantId': tenant['id'], 'branchId': c.branchId, 'hubId': h['deviceId'], 'floorName': h['floorName'], 'port': port};
+    });
+    await _announcer!.start();
     if (localDeviceToken == null) {
       localDeviceToken = await _hub!.registerSelf('This hub (${Platform.localHostname})', Platform.isWindows ? 'windows' : 'android');
     } else {
@@ -117,6 +127,8 @@ class HubHost {
     await keepHubRunning(false);
     _relay?.stop();
     _relay = null;
+    _announcer?.stop();
+    _announcer = null;
     _worker?.stop();
     await _server?.stop();
     await _db?.close();

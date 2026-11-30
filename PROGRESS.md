@@ -580,3 +580,12 @@ code, passes now); pos_app **96 passed, 5 skipped**.
   shows "Connected through the internet" and explains how to add a device on another floor (sign in once on the main
   device's Wi-Fi). Joining with email + PIN is never relayed. Branches unchanged: one main device per branch.
 - Tests: api 180 (relay 6 new), hub_server 61 (1 skipped; relay 4 new), pos_app 116 (10 skipped; routes 7 new) — all passed.
+
+## One main device per floor — Phases 1–4 of the multi-floor plan (2026-11-30)
+Behind plan feature `multi_floor_hub` (add it to a plan in the Super Admin portal to pilot). Without it nothing changes.
+- Phase 1 (cloud): migration `20261130100000_multi_floor_hub` (additive). Owner sets up a main device → picks the floor (or all floors); one per floor; replace one floor's without touching the others; floor codes G / F1 …; staff "Usual floor" in the console; pull tells each main device its floor, code, primary flag and the other floors' main devices; only the primary serves the relay.
+- Phase 2: Android foreground service + Wi-Fi/CPU locks (earlier today), battery-settings card on the main device with the fixed-IP tip, 5 s WebSocket ping.
+- Phase 3: UDP announcements merged into the scan; join picks the usual floor's main device, else asks; pairing info names the floor.
+- Phase 4: orders carry their floor; writes on another floor's order/table refused; KOT + invoice series per floor; outbox events carry HLC, floorId, hubId.
+- Not done yet: mDNS, QR scanning on phones, cloud-registry IPs on the client, client-side offline queue, `created_by_device` on every record, hub-to-hub LAN sync, 86/inventory as events, cross-floor transfer handover, health screen / network check (Phases 5–7).
+Tests: api 185 passed (24 suites); hub_server 66 passed (1 skipped); pos_app 126 passed (10 skipped); admin_web 156 passed (18 skipped). Analyzers / tsc clean (one existing eslint error in staff.controller.ts `_actor`, not from this change).

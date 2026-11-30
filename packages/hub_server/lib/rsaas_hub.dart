@@ -2,6 +2,7 @@
 library;
 
 export 'src/db.dart';
+export 'src/discovery.dart';
 export 'src/hub_service.dart';
 export 'src/license.dart';
 export 'src/permissions.dart';

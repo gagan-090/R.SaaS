@@ -279,6 +279,17 @@ class _StaffEditorState extends State<_StaffEditor> {
   String? _error;
 
   bool get _isNew => widget.user == null;
+  // usual floor: with one main device per floor, a new phone joins this floor's main device
+  List<Json> _floors = const [];
+  late String? _floorId = widget.user?['assignedFloorId'] as String?;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.api.floors().then((f) {
+      if (mounted) setState(() => _floors = [for (final x in f.cast<Json>()) if (x['deleted'] != true) x]);
+    }).catchError((Object _) {}); // no floors list: the choice just does not show
+  }
   bool get _portalInPlan => widget.limits['staffPortal'] == true;
 
   Future<void> _save() async {
@@ -306,6 +317,7 @@ class _StaffEditorState extends State<_StaffEditor> {
           if (_phone.text.trim().isNotEmpty) 'phone': _phone.text.trim(),
           if (_invite) 'sendInvite': true else 'pin': pin,
           if (_consoleLogin) 'password': _password.text,
+          if (_floors.length > 1 && _floorId != null) 'assignedFloorId': _floorId,
         });
         final inv = r['invite'] as Json?;
         done = inv == null
@@ -321,6 +333,7 @@ class _StaffEditorState extends State<_StaffEditor> {
             if (_role == 'custom') 'customRoleId': _customRoleId,
           },
           if (pin.isNotEmpty) 'pin': pin,
+          if (_floors.length > 1) 'assignedFloorId': _floorId,
         });
         done = 'Saved';
       }
@@ -398,6 +411,17 @@ class _StaffEditorState extends State<_StaffEditor> {
           ),
         if (_role == 'cashier')
           SwitchListTile(contentPadding: EdgeInsets.zero, value: _canDiscount, onChanged: (v) => setState(() => _canDiscount = v), title: const Text('Can give discounts')),
+        if (_floors.length > 1)
+          DropdownButtonFormField<String?>(
+            key: const Key('staff-floor'),
+            initialValue: _floors.any((f) => f['id'] == _floorId) ? _floorId : null,
+            decoration: const InputDecoration(labelText: 'Usual floor', helperText: 'A new phone of theirs joins this floor\'s main device'),
+            items: [
+              const DropdownMenuItem(value: null, child: Text('Any floor')),
+              for (final f in _floors) DropdownMenuItem(value: f['id'] as String, child: Text('${f['name']}')),
+            ],
+            onChanged: (v) => setState(() => _floorId = v),
+          ),
         const SizedBox(height: HPSpace.md),
         Text('PIN', style: HPType.overline(p.muted)),
         if (_isNew && _offerInvite)

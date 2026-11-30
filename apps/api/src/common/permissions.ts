@@ -122,6 +122,7 @@ export const FEATURE_FLAGS = {
   multi_cashier: 'More than one concurrent cashier session',
   waiter_app: 'Waiter role on Android',
   lan_hub: 'Other devices pair to the hub over Wi-Fi',
+  multi_floor_hub: 'One main device per floor, each working offline for its own floor',
   franchise: 'Multiple branches, consolidated dashboard and invoice',
   'roles.extended': 'IT Admin, Chef, Auditor roles; branch-scoped RBAC',
   kds: 'Kitchen Display System',

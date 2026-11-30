@@ -175,7 +175,7 @@ class _TicketCard extends StatelessWidget {
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('${ticket['where']}', style: HPType.titleCard(p.text).copyWith(fontSize: 26), maxLines: 2, overflow: TextOverflow.ellipsis),
-                  Text('KOT #${ticket['kotNo']} · ${ticket['waiter'] ?? 'No waiter'}', style: HPType.body(p.muted), maxLines: 2, overflow: TextOverflow.ellipsis),
+                  Text('KOT #${ticket['kotLabel'] ?? ticket['kotNo']} · ${ticket['waiter'] ?? 'No waiter'}', style: HPType.body(p.muted), maxLines: 2, overflow: TextOverflow.ellipsis),
                 ]),
               ),
               Column(crossAxisAlignment: CrossAxisAlignment.end, children: [

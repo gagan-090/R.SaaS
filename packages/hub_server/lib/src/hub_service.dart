@@ -106,10 +106,59 @@ class HubService {
 
   void _raise(String type, Map<String, Object?> data) => _pending?.add(HubEvent(type, data));
 
-  Future<void> _outbox(String entity, String entityId, String op, Map<String, Object?> payload) => db.execute(
-        'INSERT INTO sync_outbox(event_id, entity, entity_id, op, payload, created_at) VALUES (?,?,?,?,?,?)',
-        [uuidv7(), entity, entityId, op, jsonEncode({...payload, 'branchId': config.branchId}), nowIso(clock())],
-      );
+  Future<void> _outbox(String entity, String entityId, String op, Map<String, Object?> payload) async {
+    final h = await hubInfo();
+    final envelope = {if (h['floorId'] != null) 'floorId': h['floorId'], if (h['deviceId'] != null) 'hubId': h['deviceId']};
+    await db.execute(
+      'INSERT INTO sync_outbox(event_id, entity, entity_id, op, payload, created_at, hlc) VALUES (?,?,?,?,?,?,?)',
+      [uuidv7(), entity, entityId, op, jsonEncode({...envelope, ...payload, 'branchId': config.branchId}), nowIso(clock()), (await _hlc()).now()],
+    );
+  }
+
+  // ------------------------------------------------------------------ floors (plan feature multi_floor_hub)
+
+  Map<String, Object?>? _hubCache;
+  Hlc? _hlcClock;
+
+  /// This main device as the cloud knows it: its cloud id, its floor (null = every floor), floor code (bill / KOT
+  /// series), whether it is the primary, and the other floors that have a main device of their own.
+  Future<Map<String, Object?>> hubInfo() async => _hubCache ??= (jsonDecode(await db.getMeta('hub') ?? '{}') as Map).cast<String, Object?>();
+
+  Future<Hlc> _hlc() async {
+    if (_hlcClock case final c?) return c;
+    final id = '${(await hubInfo())['deviceId'] ?? await db.getMeta('self_device_id') ?? 'hub'}';
+    final c = Hlc(id.length > 8 ? id.substring(id.length - 8) : id, clock: clock);
+    final last = await db.selectOne('SELECT max(hlc) AS h FROM sync_outbox');
+    if (last?['h'] case final String h) c.receive(h);
+    return _hlcClock = c;
+  }
+
+  /// Whether this main device writes for [floorId]: a floor's main device for its own floor only; a main device for every
+  /// floor for each floor without a main device of its own. Without floors (takeaway) always.
+  Future<bool> ownsFloor(String? floorId) async {
+    if (floorId == null) return true;
+    final h = await hubInfo();
+    if (h['floorId'] case final String mine) return floorId == mine;
+    return !((h['floorHubs'] as List?) ?? const []).any((x) => x is Map && x['floorId'] == floorId);
+  }
+
+  Future<HubError> _otherFloor(String? floorId, [String doing = 'Orders here']) async {
+    final f = floorId == null ? null : await db.selectOne('SELECT name FROM floors WHERE id = ?', [floorId]);
+    return conflict('other_floor', '$doing belong to ${f?['name'] ?? 'another floor'}. Use a device joined to that floor\'s main device.');
+  }
+
+  Future<String?> _floorOfOrder(Map<String, Object?> o) async =>
+      o['floor_id'] as String? ?? (o['table_id'] == null ? null : (await db.selectOne('SELECT floor_id FROM tables WHERE id = ?', [o['table_id']]))?['floor_id'] as String?);
+
+  /// The order, if this main device may change it (its single writer is the main device of the order's floor).
+  Future<Map<String, Object?>> _ownOrder(String id) async {
+    final o = await _order(id);
+    final floor = await _floorOfOrder(o);
+    if (!await ownsFloor(floor)) throw await _otherFloor(floor);
+    return o;
+  }
+
+  String kotLabel(Map<String, Object?> k) => k['series'] == null ? '${k['kot_no']}' : '${k['series']}-${k['kot_no']}';
 
   Future<void> _audit(Actor a, String action, {String? objectType, String? objectId, Object? before, Object? after, String? reason}) async {
     final id = uuidv7();
@@ -202,7 +251,9 @@ class HubService {
 
   /// A new device joins the main device with an employee's (or the owner's) email + POS PIN — no pairing code, works
   /// offline. The PIN is checked against the staff list last synced from the cloud.
-  Future<Map<String, Object?>> claimWithStaff(String email, String pin, String name, String platform) => _tx(() async {
+  /// [preview]: only check the email + PIN and say who it is and their usual floor (the device picks which floor's
+  /// main device to join when several answer); no device is added.
+  Future<Map<String, Object?>> claimWithStaff(String email, String pin, String name, String platform, {bool preview = false}) => _tx(() async {
         final key = email.trim().toLowerCase();
         final f = _joinFailures[key];
         if (f != null && f.$1 >= 5 && clock().isBefore(f.$2)) {
@@ -215,9 +266,11 @@ class HubService {
           throw unauthorized('invalid_credentials', 'Wrong email or PIN, or this person is not on this restaurant\'s staff list.');
         }
         _joinFailures.remove(key);
+        final user = {'id': u['id'], 'name': u['name'], 'assignedFloorId': u['assigned_floor_id']};
+        if (preview) return {'user': user};
         await _checkNewDevice(platform);
         final d = await _addDevice(name, platform, userId: u['id']! as String);
-        return {...d, 'user': {'id': u['id'], 'name': u['name']}};
+        return {...d, 'user': user};
       });
 
   /// Registers the hub's own device (no code needed — it is the hub). Returns its device token.
@@ -377,16 +430,21 @@ class HubService {
         );
       }
       for (final r in rows('users')) {
-        await db.execute('INSERT OR REPLACE INTO users(id, name, email, status, pin_hash, roles_json) VALUES (?,?,?,?,?,?)',
-            [r['id'], r['name'], (r['email'] as String?)?.trim().toLowerCase(), r['status'], r['pinHash'], jsonEncode(r['roles'] ?? const [])]);
+        await db.execute('INSERT OR REPLACE INTO users(id, name, email, status, pin_hash, roles_json, assigned_floor_id) VALUES (?,?,?,?,?,?,?)',
+            [r['id'], r['name'], (r['email'] as String?)?.trim().toLowerCase(), r['status'], r['pinHash'], jsonEncode(r['roles'] ?? const []), r['assignedFloorId']]);
       }
       final tenant = pull['tenant'] as Map<String, Object?>?;
       if (tenant != null) await db.setMeta('tenant', jsonEncode(tenant));
       final branch = rows('branches').where((x) => x['id'] == config.branchId).firstOrNull;
       if (branch != null) await db.setMeta('branch', jsonEncode(branch));
+      if (pull['hub'] is Map) await db.setMeta('hub', jsonEncode(pull['hub']));
       if (pull['cursor'] != null) await db.setMeta('config_cursor', pull['cursor'].toString());
       if (pull['menuVersion'] != null) await db.setMeta('menu_version', pull['menuVersion'].toString());
     });
+    if (pull['hub'] is Map) {
+      _hubCache = null;
+      _hlcClock = null;
+    }
     _events.add(HubEvent('menu.version_changed', {'menuVersion': pull['menuVersion']}));
   }
 
@@ -406,6 +464,7 @@ class HubService {
     await db.transaction(() async {
       for (final e in events) {
         if (await db.selectOne('SELECT 1 FROM sync_outbox WHERE event_id = ?', [e['eventId']]) != null) continue;
+        if (e['hlc'] case final String h) (await _hlc()).receive(h);
         final newer = await db.selectOne("SELECT 1 FROM sync_outbox WHERE status = 'pending' AND entity = ? AND entity_id = ? AND created_at > ?",
             [e['entity'], e['entityId'], e['createdAt']]);
         if (newer != null) continue;
@@ -610,7 +669,7 @@ class HubService {
     }
     final byTable = {for (final o in live) if (o['table_id'] != null) o['table_id']: o};
     return {
-      'floors': await db.query('SELECT * FROM floors WHERE deleted = 0 ORDER BY sort_order'),
+      'floors': [for (final f in await db.query('SELECT * FROM floors WHERE deleted = 0 ORDER BY sort_order')) {...f, 'own': await ownsFloor(f['id'] as String?)}],
       'tables': [
         for (final t in tables)
           {
@@ -627,7 +686,10 @@ class HubService {
           },
       ],
       'openOrders': live,
-      'kds': await db.query("SELECT * FROM kitchen_tickets WHERE status <> 'served' ORDER BY created_at"),
+      'kds': [
+        for (final k in await db.query("SELECT * FROM kitchen_tickets WHERE status <> 'served' ORDER BY created_at"))
+          if (await _ownsTicket(k)) {...k, 'kot_label': kotLabel(k)},
+      ],
     };
   }
 
@@ -673,8 +735,9 @@ class HubService {
     if (type == 'takeaway' && tableId != null) throw badRequest('no_table_for_takeaway', 'Takeaway orders have no table');
     return _tx(() async {
       if (tableId != null) {
-        final table = await db.selectOne('SELECT id, name, manual_status FROM tables WHERE id = ? AND deleted = 0', [tableId]);
+        final table = await db.selectOne('SELECT id, name, manual_status, floor_id FROM tables WHERE id = ? AND deleted = 0', [tableId]);
         if (table == null) throw notFound('Table');
+        if (!await ownsFloor(table['floor_id'] as String?)) throw await _otherFloor(table['floor_id'] as String?, 'Table ${table['name']} and its orders');
         if (table['manual_status'] == 'unavailable') throw conflict('table_unavailable', 'Table ${table['name']} is marked out of use');
       }
       if (type == 'takeaway') {
@@ -688,8 +751,11 @@ class HubService {
       final id = uuidv7();
       final at = nowIso(clock());
       try {
-        await db.execute('INSERT INTO orders(id, type, table_id, waiter_id, status, opened_by, opened_at, version, updated_at) VALUES (?,?,?,?,?,?,?,1,?)',
-            [id, type, tableId, waiterId, 'open', a.id, at, at]);
+        final floor = tableId == null
+            ? (await hubInfo())['floorId']
+            : (await db.selectOne('SELECT floor_id FROM tables WHERE id = ?', [tableId]))?['floor_id'];
+        await db.execute('INSERT INTO orders(id, type, table_id, waiter_id, status, opened_by, opened_at, version, updated_at, floor_id) VALUES (?,?,?,?,?,?,?,1,?,?)',
+            [id, type, tableId, waiterId, 'open', a.id, at, at, floor]);
       } catch (e) {
         if ('$e'.contains('UNIQUE')) throw conflict('table_occupied', 'Table already has an open order');
         rethrow;
@@ -706,7 +772,7 @@ class HubService {
     a.require('order.write');
     if (lines.isEmpty) throw badRequest('no_lines', 'Add at least one line');
     return _tx(() async {
-      final o = await _order(orderId);
+      final o = await _ownOrder(orderId);
       if (o['status'] != 'open') throw conflict('order_not_open', 'Order is ${o['status']}; lines can no longer be added');
       _checkVersion(o, version);
       for (final l in lines) {
@@ -745,7 +811,7 @@ class HubService {
   Future<Map<String, Object?>> updateLine(Actor a, String orderId, String lineId, {int? qty, String? notes, int? version}) async {
     a.require('order.write');
     return _tx(() async {
-      final o = await _order(orderId);
+      final o = await _ownOrder(orderId);
       _checkVersion(o, version);
       final l = await db.selectOne('SELECT * FROM order_lines WHERE id = ? AND order_id = ?', [lineId, orderId]);
       if (l == null) throw notFound('Line');
@@ -763,21 +829,23 @@ class HubService {
   Future<Map<String, Object?>> sendKot(Actor a, String orderId) async {
     a.require('order.write');
     return _tx(() async {
-      final o = await _order(orderId);
+      final o = await _ownOrder(orderId);
       if (o['status'] != 'open') throw conflict('order_not_open', 'Order is ${o['status']}');
       final pending = await db.query("SELECT id FROM order_lines WHERE order_id = ? AND status = 'pending'", [orderId]);
       if (pending.isEmpty) throw conflict('nothing_to_send', 'No new lines to send');
       final at = nowIso(clock());
       await db.execute("UPDATE order_lines SET status = 'sent', sent_at = ? WHERE order_id = ? AND status = 'pending'", [at, orderId]);
-      final kotNo = ((await db.selectOne('SELECT coalesce(max(kot_no), 0) + 1 AS n FROM kitchen_tickets'))!['n']! as int);
+      // each floor's main device counts its own KOTs (G-12, F1-12): two floors never print the same number
+      final series = (await hubInfo())['floorCode'] as String?;
+      final kotNo = ((await db.selectOne('SELECT coalesce(max(kot_no), 0) + 1 AS n FROM kitchen_tickets WHERE series IS ?', [series]))!['n']! as int);
       final id = uuidv7();
       final ids = pending.map((r) => r['id']).toList();
-      await db.execute('INSERT INTO kitchen_tickets(id, order_id, kot_no, line_ids_json, status, created_at) VALUES (?,?,?,?,?,?)', [id, orderId, kotNo, jsonEncode(ids), 'new', at]);
+      await db.execute('INSERT INTO kitchen_tickets(id, order_id, kot_no, line_ids_json, status, created_at, series) VALUES (?,?,?,?,?,?,?)', [id, orderId, kotNo, jsonEncode(ids), 'new', at, series]);
       await _outbox('kitchen_ticket', id, 'create', (await db.selectOne('SELECT * FROM kitchen_tickets WHERE id = ?', [id]))!);
       await _bump(orderId);
       _raise('kds.ticket_created', {'ticketId': id, 'orderId': orderId, 'kotNo': kotNo});
       _raise('order.updated', {'orderId': orderId});
-      return {'ticketId': id, 'kotNo': kotNo, 'lineIds': ids};
+      return {'ticketId': id, 'kotNo': kotNo, 'kotLabel': kotLabel({'kot_no': kotNo, 'series': series}), 'lineIds': ids};
     });
   }
 
@@ -789,7 +857,7 @@ class HubService {
     a.require('order.reverse');
     if (!isValidReason(reason)) throw badRequest('reason_required', 'A reason is required to reverse an item');
     return _tx(() async {
-      final o = await _order(orderId);
+      final o = await _ownOrder(orderId);
       final l = await db.selectOne('SELECT * FROM order_lines WHERE id = ? AND order_id = ?', [lineId, orderId]);
       if (l == null) throw notFound('Line');
       if (l['status'] == 'reversed') throw conflict('already_reversed', 'Line is already reversed');
@@ -836,7 +904,7 @@ class HubService {
     a.require('order.transfer');
     await requireFeature('tables');
     return _tx(() async {
-      final o = await _order(orderId);
+      final o = await _ownOrder(orderId);
       if (o['type'] != 'dine_in' || o['table_id'] == null) throw conflict('not_dine_in', 'Only dine-in orders sit at a table');
       if (!['open', 'billed'].contains(o['status'])) throw conflict('order_closed', 'Order is ${o['status']}');
       _checkVersion(o, version);
@@ -844,6 +912,9 @@ class HubService {
       final target = await db.selectOne('SELECT * FROM tables WHERE id = ? AND deleted = 0', [toTableId]);
       if (target == null) throw notFound('Table');
       if (target['manual_status'] == 'unavailable') throw conflict('table_unavailable', 'Table ${target['name']} is marked out of use');
+      if (!await ownsFloor(target['floor_id'] as String?)) {
+        throw await _otherFloor(target['floor_id'] as String?, 'Moving an order there is not possible yet: table ${target['name']} and its orders');
+      }
       final from = o['table_id']! as String;
       try {
         final n = await db.execute('UPDATE orders SET table_id = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?',
@@ -888,7 +959,9 @@ class HubService {
   /// 007B/20261120/173045123. A clash (same millisecond) gets -2, -3 … so a number is never issued twice.
   Future<String> _nextInvoiceNo() async {
     final tenant = jsonDecode(await db.getMeta('tenant') ?? '{}') as Map<String, Object?>;
-    final base = invoiceNoAt(restaurantHexId(tenant['code'] as String?), clock());
+    // a floor's own main device puts its floor code in (007B-F1/…): two floors never issue the same number
+    final code = (await hubInfo())['floorCode'];
+    final base = invoiceNoAt('${restaurantHexId(tenant['code'] as String?)}${code == null ? '' : '-$code'}', clock());
     var no = base;
     for (var n = 2; await db.selectOne('SELECT 1 FROM bills WHERE invoice_no = ?', [no]) != null; n++) {
       no = '$base-$n';
@@ -913,7 +986,7 @@ class HubService {
       }
     }
     return _tx(() async {
-      final o = await _order(orderId);
+      final o = await _ownOrder(orderId);
       if (o['status'] != 'open') throw conflict('order_not_open', 'Order is ${o['status']}');
       final lines = await _lines(orderId);
       if (lines.where((l) => l['status'] != 'reversed').isEmpty) throw conflict('empty_order', 'Nothing to bill');
@@ -962,6 +1035,7 @@ class HubService {
     if (amountPaise < 0) throw badRequest('bad_tip', 'Tip cannot be negative');
     return _tx(() async {
       final bill = await _bill(billId);
+      await _ownOrder(bill['order_id']! as String);
       if (bill['status'] != 'open') throw conflict('bill_paid', 'Bill is already paid');
       final o = await _order(bill['order_id']! as String);
       final waiter = waiterId ?? o['waiter_id'] as String?;
@@ -999,6 +1073,7 @@ class HubService {
       final again = await db.selectOne('SELECT response_json FROM payments WHERE idempotency_key = ?', [idempotencyKey]);
       if (again != null) return {...jsonDecode(again['response_json']! as String) as Map<String, Object?>, 'replayed': true};
       final bill = await _bill(billId);
+      await _ownOrder(bill['order_id']! as String);
       if (bill['status'] == 'paid') throw conflict('bill_paid', 'Bill is already fully paid');
       final paidSoFar = ((await db.selectOne('SELECT coalesce(sum(amount_paise),0) AS s FROM payments WHERE bill_id = ?', [billId]))!['s']! as int);
       final total = bill['total_paise']! as int;
@@ -1053,11 +1128,12 @@ class HubService {
     final tickets = await db.query("SELECT * FROM kitchen_tickets WHERE status <> 'served' ORDER BY created_at, kot_no");
     final out = <Map<String, Object?>>[];
     for (final k in tickets) {
+      if (!await _ownsTicket(k)) continue; // another floor's kitchen tickets are shown on that floor
       final o = await _order(k['order_id']! as String);
       final ids = (jsonDecode(k['line_ids_json']! as String) as List).cast<String>().toSet();
       final lines = (await _lines(o['id']! as String)).where((l) => ids.contains(l['id']));
       out.add({
-        'id': k['id'], 'kotNo': k['kot_no'], 'status': k['status'], 'createdAt': k['created_at'], 'readyAt': k['ready_at'],
+        'id': k['id'], 'kotNo': k['kot_no'], 'kotLabel': kotLabel(k), 'status': k['status'], 'createdAt': k['created_at'], 'readyAt': k['ready_at'],
         'orderId': o['id'], 'where': await _where(o), 'waiter': await _userName(o['waiter_id']),
         'lines': [
           for (final l in lines) {'id': l['id'], 'name': l['name_snapshot'], 'qty': l['qty'], 'notes': l['notes'], 'reversed': l['status'] == 'reversed'},
@@ -1081,6 +1157,7 @@ class HubService {
     return _tx(() async {
       final k = await db.selectOne('SELECT * FROM kitchen_tickets WHERE id = ?', [ticketId]);
       if (k == null) throw notFound('Kitchen ticket');
+      await _ownOrder(k['order_id']! as String);
       final allowed = _kdsFlow[k['status']] ?? const <String>[];
       if (!allowed.contains(status)) throw conflict('bad_transition', 'Ticket is ${k['status']}; it cannot become $status');
       final at = nowIso(clock());
@@ -1093,9 +1170,15 @@ class HubService {
     });
   }
 
+  Future<bool> _ownsTicket(Map<String, Object?> k) async {
+    final o = await db.selectOne('SELECT * FROM orders WHERE id = ?', [k['order_id']]);
+    return o == null || await ownsFloor(await _floorOfOrder(o));
+  }
+
   /// Kitchen status per KOT for an order (the waiter sees "ready" on the order screen).
   Future<List<Map<String, Object?>>> ticketsForOrder(String orderId) =>
-      db.query('SELECT id, kot_no, status, created_at, ready_at FROM kitchen_tickets WHERE order_id = ? ORDER BY kot_no', [orderId]);
+      db.query("SELECT id, kot_no, status, created_at, ready_at, CASE WHEN series IS NULL THEN CAST(kot_no AS TEXT) ELSE series || '-' || kot_no END AS kot_label "
+          'FROM kitchen_tickets WHERE order_id = ? ORDER BY kot_no', [orderId]);
 
   Future<Map<String, Object?>> _insertAdjustment(Actor a, String billId, String type, int amountPaise, String reason, String? approvedBy) async {
     final id = uuidv7();
@@ -1115,6 +1198,7 @@ class HubService {
     if (amountPaise == 0) throw badRequest('bad_amount', 'Adjustment amount cannot be zero');
     return _tx(() async {
       final bill = await _bill(billId);
+      await _ownOrder(bill['order_id']! as String);
       if (bill['status'] != 'paid') throw conflict('bill_not_paid', 'Only paid bills take adjustments; edit the open bill instead');
       String? approvedBy;
       if (!a.permissions.contains('bill.adjust')) approvedBy = await _approve(approverUserId, approverPin, 'bill.adjust');
@@ -1191,6 +1275,7 @@ class HubService {
     return kotReceipt(
       width: width,
       kotNo: k['kot_no']! as int,
+      series: k['series'] as String?,
       where: await _where(o),
       waiter: await _userName(o['waiter_id']),
       time: _local(k['created_at']! as String),
