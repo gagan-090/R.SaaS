@@ -237,7 +237,8 @@ model Branch {
   name        String
   address     String?
   gstin       String?
-  settings    Json             @default("{}")
+  settings    Json             @default("{}") // e.g. { staffAnyFloor: false }
+  hubKey      String?          @map("hub_key") // shared by the branch's main devices (roaming passes, LAN sync)
   seq         BigInt           @default(0) // config cursor (set by trigger)
   createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
   tenant      RestaurantTenant @relation(fields: [tenantId], references: [id])
@@ -411,6 +412,7 @@ model Device {
   floorId         String?        @map("floor_id") @db.Uuid // main device of this floor only (null = the whole branch)
   isPrimary       Boolean        @default(false) @map("is_primary") // the branch's primary main device (serves the relay)
   lastKnownIps    String[]       @default([]) @map("last_known_ips") // reported by the main device itself
+  certFingerprint String?        @map("cert_fingerprint") // its LAN certificate (pinned by phones and other floors)
 
   @@index([tenantId, branchId])
   @@map("devices")

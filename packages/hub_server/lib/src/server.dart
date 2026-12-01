@@ -94,10 +94,29 @@ class HubServer {
       final h = await hub.hubInfo();
       return _json({'app': 'bhojmitra-hub', 'hubName': hubName, 'restaurant': tenant['name'], 'restaurantId': tenant['id'], 'branchId': hub.config.branchId,
         'branchCode': hub.config.branchCode, 'certFingerprint': certFingerprint, 'addresses': await addresses?.call() ?? const <String>[],
-        'hubId': h['deviceId'], 'floorId': h['floorId'], 'floorName': h['floorName'],
+        'hubId': h['deviceId'], 'floorId': h['floorId'], 'floorName': h['floorName'], 'staffAnyFloor': h['staffAnyFloor'] != false,
+        // the branch's other main devices: a phone that walks to their floor trusts only these certificates
+        'peers': [
+          for (final p in (h['peers'] as List?) ?? const [])
+            if (p is Map && p['fingerprint'] != null) {'fingerprint': p['fingerprint'], 'floorId': p['floorId'], 'floorName': p['floorName'], 'name': p['name']},
+        ],
         // one cloud relay per branch: only the primary main device offers it
         'cloudUrl': h['isPrimary'] == false ? null : cloudUrl});
     });
+    // a fresh pass for this device (to move to another floor's main device), null with a single main device
+    r.get('/pairing/pass', (Request q) async => _json({'devicePass': await hub.devicePass(await hub.authenticateDevice(q.headers['x-device-token']))}));
+    r.post('/pairing/roam', (Request q) async {
+      if (q.headers[relayHeader] != null) throw HubError(403, 'not_relayed', 'Moving to another floor works on that floor\'s Wi-Fi');
+      final b = await _body(q);
+      return _json(await hub.roam(b['devicePass'] as String?, b['sessionPass'] as String?), 201);
+    });
+    // another floor's main device on this network reads this one's orders (Setup C: floors share one network)
+    r.get('/peer/events', (Request q) async {
+      if (q.headers[relayHeader] != null) throw HubError(403, 'not_relayed', 'Main devices sync with each other only on the restaurant network');
+      await hub.checkPeerKey(q.headers['x-peer-key']);
+      return _json(await hub.peerEvents(int.tryParse(q.url.queryParameters['after'] ?? '') ?? 0));
+    });
+
     // the relay asks whether a device token is one of this hub's devices before it sends live events to it
     r.get('/whoami', (Request q) async {
       final deviceId = await hub.authenticateDevice(q.headers['x-device-token']);

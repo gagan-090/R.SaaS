@@ -118,7 +118,7 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
         });
         return;
       }
-      await ref.read(setupProvider.notifier).save(DeviceSetup(hubBaseUrl: joined.baseUrl, deviceToken: joined.deviceToken, fingerprint: joined.fingerprint));
+      await ref.read(setupProvider.notifier).save(DeviceSetup(hubBaseUrl: joined.baseUrl, deviceToken: joined.deviceToken, fingerprint: joined.fingerprint, devicePass: joined.devicePass));
     } catch (e) {
       if (mounted) setState(() => _error = errText(e));
     } finally {

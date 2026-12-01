@@ -10,11 +10,13 @@ import 'package:rsaas_ui_kit/rsaas_ui_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../hub/hub_api.dart';
+import '../hub/pinning.dart' show ProbedHub, pinnedHttpClient;
 import '../hub/hub_mode.dart';
 
 /// How this device reaches its hub. Device tokens are kept in the OS secure store (DPAPI / Android Keystore).
 class DeviceSetup {
-  const DeviceSetup({required this.hubBaseUrl, required this.deviceToken, this.fingerprint, this.hubConfig, this.altUrls = const [], this.relayUrl});
+  const DeviceSetup({required this.hubBaseUrl, required this.deviceToken, this.fingerprint, this.hubConfig, this.altUrls = const [], this.relayUrl,
+      this.devicePass, this.peers = const []});
   final String hubBaseUrl;
   final String deviceToken;
   final String? fingerprint;
@@ -25,6 +27,11 @@ class DeviceSetup {
   /// The hub through the cloud relay, for when none of its addresses can be reached (another floor / ISP).
   final String? relayUrl;
 
+  /// One main device per floor: the pass that lets this device move to another floor's main device, and the
+  /// certificates of those main devices (the only ones it moves to).
+  final String? devicePass;
+  final List<String> peers;
+
   /// Present when this device IS the hub (Hub mode).
   final HubHostConfig? hubConfig;
   bool get isHub => hubConfig != null;
@@ -33,6 +40,8 @@ class DeviceSetup {
         'hubBaseUrl': hubBaseUrl, 'deviceToken': deviceToken, 'fingerprint': fingerprint,
         if (altUrls.isNotEmpty) 'altUrls': altUrls,
         'relayUrl': ?relayUrl,
+        'devicePass': ?devicePass,
+        if (peers.isNotEmpty) 'peers': peers,
         if (hubConfig != null)
           'hub': {
             'cloudUrl': hubConfig!.cloudUrl, 'cloudDeviceToken': hubConfig!.cloudDeviceToken, 'branchId': hubConfig!.branchId,
@@ -48,6 +57,8 @@ class DeviceSetup {
       fingerprint: j['fingerprint'] as String?,
       altUrls: [for (final u in (j['altUrls'] as List? ?? const [])) '$u'],
       relayUrl: j['relayUrl'] as String?,
+      devicePass: j['devicePass'] as String?,
+      peers: [for (final p in (j['peers'] as List? ?? const [])) '$p'],
       hubConfig: h == null
           ? null
           : HubHostConfig(cloudUrl: h['cloudUrl'] as String, cloudDeviceToken: h['cloudDeviceToken'] as String, branchId: h['branchId'] as String,
@@ -113,10 +124,28 @@ final hubHostProvider = Provider<HubHost>((ref) => HubHost());
 
 /// Builds the hub client for a setup; tests override this with a fake.
 final hubApiFactoryProvider = Provider<HubApi Function(DeviceSetup)>(
-  (ref) => (s) => HttpHubApi(baseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, certFingerprint: s.fingerprint, alternates: s.altUrls, relayUrl: s.relayUrl,
-      // the main device itself always reaches its own hub on this device
-      onRoutes: s.isHub ? null : (lan, relay) => ref.read(setupProvider.notifier).saveRoutes(lan, relay)),
+  (ref) => (s) {
+    final api = HttpHubApi(baseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, certFingerprint: s.fingerprint, alternates: s.altUrls, relayUrl: s.relayUrl,
+        peers: s.peers,
+        // the main device itself always reaches its own hub on this device
+        onRoutes: s.isHub ? null : (lan, relay) => ref.read(setupProvider.notifier).saveRoutes(lan, relay),
+        onPeers: s.isHub ? null : (peers, pass) => ref.read(setupProvider.notifier).savePeers(peers, pass),
+        onRoam: s.isHub ? null : (hub, sessionPass) => ref.read(setupProvider.notifier).roam(hub, sessionPass));
+    // moved to another floor's main device: the person stays signed in there
+    final carried = ref.read(carriedSessionProvider);
+    if (carried != null) {
+      api.sessionToken = carried;
+      Future.microtask(() => ref.read(carriedSessionProvider.notifier).state = null);
+    }
+    return api;
+  },
 );
+
+/// The session the next main device gave this device when it moved floors (taken by the next [HttpHubApi]).
+final carriedSessionProvider = StateProvider<String?>((ref) => null);
+
+/// The pass request to another floor's main device (tests replace it).
+final roamHttpProvider = Provider<http.Client Function(String fingerprint)>((ref) => pinnedHttpClient);
 
 class SetupNotifier extends AsyncNotifier<DeviceSetup?> {
   @override
@@ -135,7 +164,37 @@ class SetupNotifier extends AsyncNotifier<DeviceSetup?> {
   Future<void> saveRoutes(List<String> altUrls, String? relayUrl) async {
     final s = state.valueOrNull;
     if (s == null || s.isHub) return;
-    await save(DeviceSetup(hubBaseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, fingerprint: s.fingerprint, altUrls: altUrls, relayUrl: relayUrl));
+    await save(DeviceSetup(hubBaseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, fingerprint: s.fingerprint, altUrls: altUrls, relayUrl: relayUrl,
+        devicePass: s.devicePass, peers: s.peers));
+  }
+
+  /// Remembers the other floors' main devices and this device's pass to them (no reconnect).
+  Future<void> savePeers(List<String> peers, String? devicePass) async {
+    final s = state.valueOrNull;
+    if (s == null || s.isHub) return;
+    await save(DeviceSetup(hubBaseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, fingerprint: s.fingerprint, altUrls: s.altUrls, relayUrl: s.relayUrl,
+        devicePass: devicePass ?? s.devicePass, peers: peers));
+  }
+
+  /// The waiter walked to another floor: this device moves to that floor's main device with its pass, and whoever is
+  /// signed in stays signed in. False when that main device refused (the person then joins it with email + PIN).
+  Future<bool> roam(ProbedHub hub, String? sessionPass) async {
+    final s = state.valueOrNull;
+    if (s == null || s.isHub || s.devicePass == null) return false;
+    final base = 'https://${hub.host}:${hub.port}/hub/v1';
+    try {
+      final r = await ref.read(roamHttpProvider)(hub.fingerprint).post(Uri.parse('$base/pairing/roam'),
+          headers: {'content-type': 'application/json'}, body: jsonEncode({'devicePass': s.devicePass, 'sessionPass': sessionPass})).timeout(const Duration(seconds: 10));
+      if (r.statusCode != 201) return false;
+      final j = jsonDecode(r.body) as Map<String, dynamic>;
+      ref.read(carriedSessionProvider.notifier).state = j['sessionToken'] as String?;
+      if (j['sessionToken'] == null) ref.read(sessionProvider.notifier).state = null; // sign in again on this floor
+      await save(DeviceSetup(hubBaseUrl: base, deviceToken: j['deviceToken'] as String, fingerprint: hub.fingerprint,
+          devicePass: j['devicePass'] as String? ?? s.devicePass, peers: [for (final p in {...s.peers, if (s.fingerprint != null) s.fingerprint!}) if (p != hub.fingerprint) p]));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Main device only: point the hub's cloud sync at a new server address (e.g. the server's Wi-Fi IP changed).

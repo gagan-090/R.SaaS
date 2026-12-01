@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:rsaas_hub/rsaas_hub.dart';
 import 'package:shelf/shelf.dart';
 import 'package:test/test.dart';
@@ -118,6 +120,76 @@ void main() {
       expect(info, containsPair('floorId', f2));
       expect(info, containsPair('floorName', 'Ground'));
       expect(info['cloudUrl'], isNull); // not the primary: the branch's relay is on the primary
+    });
+  });
+
+  group('two floors: moving a phone and syncing on a shared network', () {
+    late Harness g, f;
+    const a = '01900000-0000-7000-8000-00000000ab01', b = '01900000-0000-7000-8000-00000000ab02';
+    Future<void> setup(Harness h, String me, String floor, String code, String other, String otherFloor, {bool anyFloor = true}) => h.hub.applyConfig({
+          'hub': {'deviceId': me, 'floorId': floor, 'floorCode': code, 'floorName': floor, 'isPrimary': floor == 'f1', 'branchKey': 'k-shared', 'staffAnyFloor': anyFloor,
+            'floorHubs': [{'floorId': otherFloor}],
+            'peers': [{'hubId': other, 'floorId': otherFloor, 'floorName': otherFloor, 'name': 'POS', 'fingerprint': 'FP-$other', 'addresses': ['10.0.0.9']}]},
+          'floors': [{'id': 'f1', 'name': 'Ground', 'sortOrder': 0, 'deleted': false}, {'id': 'f2', 'name': 'First floor', 'sortOrder': 1, 'deleted': false}],
+          'tables': [{'id': Harness.t3, 'floorId': 'f2', 'name': '3', 'seats': 4, 'layoutX': 0, 'layoutY': 0, 'deleted': false}],
+        });
+    setUp(() async {
+      g = await Harness.start();
+      f = await Harness.start();
+      await setup(g, a, 'f1', 'G', b, 'f2');
+      await setup(f, b, 'f2', 'F1', a, 'f1');
+    });
+    tearDown(() async {
+      await g.close();
+      await f.close();
+    });
+
+    test('a waiter walks to the other floor: the phone moves there by itself and stays signed in', () async {
+      final joined = await f.hub.claimWithStaff('ravi@demo.test', Harness.pins[Harness.cashier]!, 'Ravi phone', 'android');
+      final session = await f.hub.staffLogin(joined['deviceId']! as String, Harness.cashier, Harness.pins[Harness.cashier]!);
+      final moved = await g.hub.roam(joined['devicePass'] as String?, session['sessionPass'] as String?);
+      expect(moved['deviceId'], joined['deviceId']);
+      final actor = await g.hub.authenticate(moved['deviceToken']! as String, moved['sessionToken']! as String);
+      expect(actor.userId, Harness.cashier);
+      // a second move (back and forth) just renews it
+      expect((await g.hub.roam(moved['devicePass'] as String?, null))['sessionToken'], isNull);
+      // tampered or another restaurant's pass: no
+      await expectLater(g.hub.roam('${joined['devicePass']}x', null), throwsA(isA<HubError>().having((e) => e.status, 'status', 401)));
+      await expectLater(g.hub.roam(signPass('other-key', {'t': 'device', 'b': Harness.branchId, 'd': 'x', 'exp': '2999-01-01T00:00:00Z'}), null), throwsA(isA<HubError>()));
+      // never through the internet
+      final relayed = await g.server.handler(Request('POST', Uri.parse('http://hub/hub/v1/pairing/roam'), headers: {'x-rsaas-relay': '1', 'content-type': 'application/json'},
+          body: jsonEncode({'devicePass': joined['devicePass']})));
+      expect(relayed.statusCode, 403);
+    });
+
+    test('the owner keeps staff on their own floor: moving is refused', () async {
+      await setup(g, a, 'f1', 'G', b, 'f2', anyFloor: false);
+      final joined = await f.hub.claimWithStaff('ravi@demo.test', Harness.pins[Harness.cashier]!, 'Ravi phone', 'android');
+      await expectLater(g.hub.roam(joined['devicePass'] as String?, null), throwsA(isA<HubError>().having((e) => e.code, 'code', 'floor_locked')));
+    });
+
+    test('shared network: each floor\'s main device reads the other\'s orders, only with the branch key', () async {
+      final s = await g.login(Harness.cashier);
+      final o = (await g.post('/orders', session: s, body: {'type': 'dine_in', 'tableId': Harness.t1})).json;
+      await g.post('/orders/${o['id']}/lines', session: s, body: {'lines': [{'menuItemId': Harness.naan, 'qty': 2}]});
+      await g.post('/orders/${o['id']}/kot', session: s);
+      final seen = <String>[];
+      http.Client toGround(String fp) => MockClient((r) async {
+            seen.add('$fp ${r.url.host}');
+            final res = await g.server.handler(Request(r.method, Uri.parse('http://hub${r.url.path}?${r.url.query}'), headers: r.headers));
+            return http.Response(await res.readAsString(), res.statusCode);
+          });
+      final sync = PeerSync(f.hub, clientFor: toGround);
+      expect(await sync.syncOnce(), greaterThan(0));
+      expect(seen.first, 'FP-$a 10.0.0.9'); // only the certificate the cloud listed
+      final fs = await f.login(Harness.cashier);
+      final state = (await f.get('/state', session: fs)).json;
+      expect((state['tables'] as List).firstWhere((t) => (t as Map)['id'] == Harness.t1), containsPair('status', 'occupied'));
+      expect((await f.get('/sync/status', session: fs)).json['peers'], [containsPair('reachable', true)]);
+      expect(await sync.syncOnce(), 0); // nothing new: the cursor moved on
+      // without the key nothing is shared
+      final res = await g.server.handler(Request('GET', Uri.parse('http://hub/hub/v1/peer/events?after=0'), headers: {'x-peer-key': 'nope'}));
+      expect(res.statusCode, 401);
     });
   });
 }

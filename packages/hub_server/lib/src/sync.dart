@@ -79,8 +79,8 @@ class CloudClient {
   }
 
   /// Tells the cloud which terminals are on this hub and who is signed in on each (shown in the console).
-  Future<void> reportDevices(List<Map<String, Object?>> devices, {List<String>? addresses}) async {
-    final r = await _http.post(Uri.parse('$baseUrl/sync/devices'), headers: _h, body: jsonEncode({'devices': devices, if (addresses != null) 'addresses': addresses.take(10).toList()})).timeout(const Duration(seconds: 20));
+  Future<void> reportDevices(List<Map<String, Object?>> devices, {List<String>? addresses, String? certFingerprint}) async {
+    final r = await _http.post(Uri.parse('$baseUrl/sync/devices'), headers: _h, body: jsonEncode({'devices': devices, if (addresses != null) 'addresses': addresses.take(10).toList(), if (certFingerprint != null) 'certFingerprint': certFingerprint})).timeout(const Duration(seconds: 20));
     if (r.statusCode != 200) throw http.ClientException('device report failed: ${r.statusCode}');
   }
 
@@ -111,7 +111,10 @@ class PushOutcome {
 /// the cloud already has it — so a batch replayed after a lost response is harmless (exactly-once storage).
 class SyncWorker {
   SyncWorker(this.db, this.hub, this.cloud,
-      {this.batchSize = 200, this.interval = const Duration(seconds: 5), this.maxBackoff = const Duration(minutes: 5), this.pullEvery = const Duration(seconds: 60), this.addresses});
+      {this.batchSize = 200, this.interval = const Duration(seconds: 5), this.maxBackoff = const Duration(minutes: 5), this.pullEvery = const Duration(seconds: 60), this.addresses, this.certFingerprint});
+
+  /// This main device's LAN certificate, reported so phones and the other floors' main devices can trust it.
+  final String? certFingerprint;
 
   /// This main device's addresses, reported to the cloud (owner's view; other floors' main devices can try them).
   final Future<List<String>> Function()? addresses;
@@ -231,7 +234,7 @@ class SyncWorker {
       try {
         await pullOnce();
         await pullHistory();
-        await cloud.reportDevices(await hub.deviceReport(), addresses: await addresses?.call());
+        await cloud.reportDevices(await hub.deviceReport(), addresses: await addresses?.call(), certFingerprint: certFingerprint);
       } catch (_) {
         // offline: keep working on the LAN; the next tick retries
       }

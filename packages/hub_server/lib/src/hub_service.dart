@@ -242,7 +242,8 @@ class HubService {
     final token = randomToken();
     await db.execute('INSERT INTO devices(id, name, platform, token_hash, paired_at) VALUES (?,?,?,?,?)', [id, name, platform, sha256Hex(token), nowIso(clock())]);
     await _audit(Actor(deviceId: id, userId: userId), 'device.paired', objectType: 'device', objectId: id, after: {'name': name, 'platform': platform, if (userId != null) 'by': userId});
-    return {'deviceId': id, 'deviceToken': token, 'branchId': config.branchId};
+    final pass = await devicePass(id);
+    return {'deviceId': id, 'deviceToken': token, 'branchId': config.branchId, if (pass != null) 'devicePass': pass};
   }
 
   /// Wrong PINs per email: 5 in a row lock that email out of device joining for 5 minutes (a 4-digit PIN must not
@@ -343,14 +344,87 @@ class HubService {
     if (u == null || u['status'] != 'active' || u['pin_hash'] == null || !verifyArgon2(u['pin_hash']! as String, pin)) {
       throw unauthorized('invalid_pin', 'Wrong user or PIN');
     }
+    return _newSession(u, deviceId);
+  }
+
+  Future<Map<String, Object?>> _newSession(Map<String, Object?> u, String deviceId) async {
     final token = randomToken();
+    final expires = clock().add(const Duration(hours: 12));
     await db.execute('INSERT INTO sessions(token_hash, user_id, device_id, created_at, expires_at) VALUES (?,?,?,?,?)',
-        [sha256Hex(token), userId, deviceId, nowIso(clock()), nowIso(clock().add(const Duration(hours: 12)))]);
+        [sha256Hex(token), u['id'], deviceId, nowIso(clock()), nowIso(expires)]);
     final roles = (jsonDecode(u['roles_json']! as String) as List).cast<Map<String, Object?>>();
+    final key = (await hubInfo())['branchKey'] as String?;
     return {
       'sessionToken': token,
-      'user': {'id': userId, 'name': u['name'], 'roles': [for (final r in roles) r['role']]},
+      'user': {'id': u['id'], 'name': u['name'], 'roles': [for (final r in roles) r['role']]},
       'permissions': permissionsFor(roles).toList()..sort(),
+      // lets this person stay signed in when the device moves to another floor's main device
+      if (key != null) 'sessionPass': signPass(key, {'t': 'session', 'b': config.branchId, 'u': u['id'], 'd': deviceId, 'exp': nowIso(expires)}),
+    };
+  }
+
+  // ------------------------------------------------------------------ moving between floors / main devices syncing
+
+  /// A pass for one of this main device's devices: another floor's main device of the branch accepts it (offline too),
+  /// so the device moves there without joining again. Null with a single main device.
+  Future<String?> devicePass(String deviceId) async {
+    final key = (await hubInfo())['branchKey'] as String?;
+    final d = await db.selectOne('SELECT name, platform, revoked_at FROM devices WHERE id = ?', [deviceId]);
+    if (key == null || d == null || d['revoked_at'] != null) return null;
+    return signPass(key, {'t': 'device', 'b': config.branchId, 'd': deviceId, 'n': d['name'], 'p': d['platform'], 'exp': nowIso(clock().add(const Duration(days: 30)))});
+  }
+
+  /// A device that joined another floor's main device arrives here (the waiter walked to this floor): it is let in with
+  /// its pass, keeps its id, and the person signed in on it stays signed in. The owner can turn this off.
+  Future<Map<String, Object?>> roam(String? devicePassIn, String? sessionPassIn) => _tx(() async {
+        final h = await hubInfo();
+        final key = h['branchKey'] as String?;
+        if (key == null) throw forbidden('roaming_off', 'Join this main device with your email and PIN.');
+        if (h['staffAnyFloor'] == false) {
+          throw forbidden('floor_locked', 'Staff stay on their own floor in this restaurant. Join this floor\'s main device with your email and PIN, or ask the owner.');
+        }
+        final p = verifyPass(key, devicePassIn, 'device', config.branchId, clock());
+        if (p == null) throw unauthorized('invalid_pass', 'Join this main device with your email and PIN.');
+        final id = '${p['d']}';
+        final row = await db.selectOne('SELECT revoked_at FROM devices WHERE id = ?', [id]);
+        if (row?['revoked_at'] != null) throw unauthorized('device_revoked', 'This device was removed. Join again with your email and PIN.');
+        final token = randomToken();
+        if (row == null) {
+          await db.execute('INSERT INTO devices(id, name, platform, token_hash, paired_at) VALUES (?,?,?,?,?)', [id, '${p['n'] ?? 'Device'}', '${p['p'] ?? ''}', sha256Hex(token), nowIso(clock())]);
+          await _audit(Actor(deviceId: id), 'device.roamed', objectType: 'device', objectId: id, after: {'name': p['n']});
+        } else {
+          await db.execute('UPDATE devices SET token_hash = ? WHERE id = ?', [sha256Hex(token), id]);
+        }
+        Map<String, Object?>? session;
+        final s = verifyPass(key, sessionPassIn, 'session', config.branchId, clock());
+        if (s != null && s['d'] == id) {
+          final u = await db.selectOne('SELECT * FROM users WHERE id = ?', [s['u']]);
+          if (u != null && u['status'] == 'active') session = await _newSession(u, id);
+        }
+        return {'deviceId': id, 'deviceToken': token, 'devicePass': await devicePass(id), ...?session};
+      });
+
+  /// Another main device of the branch on this network (shared Wi-Fi): it reads this one's orders, KOTs and bills.
+  Future<void> checkPeerKey(String? given) async {
+    final key = (await hubInfo())['branchKey'] as String?;
+    if (key == null || given == null || !constantTimeEquals(peerKey(key), given)) throw unauthorized('invalid_peer', 'Not a main device of this restaurant');
+  }
+
+  static String peerKey(String branchKey) => sha256Hex('peer|$branchKey');
+
+  /// This main device's own events after [after] (outbox order) for another floor's main device.
+  Future<Map<String, Object?>> peerEvents(int after, {int limit = 500}) async {
+    final rows = await db.query('SELECT * FROM sync_outbox WHERE seq > ? ORDER BY seq LIMIT ?', [after, limit]);
+    final max = (await db.selectOne('SELECT coalesce(max(seq), 0) AS m FROM sync_outbox'))!['m']! as int;
+    return {
+      'events': [
+        for (final r in rows)
+          if (_historyTables.containsKey(r['entity']) || r['entity'] == 'payment' || r['entity'] == 'tip_allocation')
+            {'eventId': r['event_id'], 'entity': r['entity'], 'entityId': r['entity_id'], 'op': r['op'], 'payload': jsonDecode(r['payload']! as String), 'createdAt': r['created_at'], 'hlc': r['hlc']},
+      ],
+      'last': rows.isEmpty ? after : rows.last['seq'],
+      'maxSeq': max,
+      'more': rows.length == limit,
     };
   }
 
@@ -702,7 +776,9 @@ class HubService {
   Future<Map<String, Object?>> syncStatus() async {
     final rows = await db.query('SELECT status, count(*) AS n FROM sync_outbox GROUP BY status');
     final m = {for (final r in rows) r['status']: r['n']};
-    return {'pending': m['pending'] ?? 0, 'pushed': m['pushed'] ?? 0, 'failed': m['failed'] ?? 0, 'lastPullAt': await db.getMeta('last_pull_at')};
+    final peers = await db.getMeta('peer_status');
+    return {'pending': m['pending'] ?? 0, 'pushed': m['pushed'] ?? 0, 'failed': m['failed'] ?? 0, 'lastPullAt': await db.getMeta('last_pull_at'),
+      if (peers != null) 'peers': jsonDecode(peers)};
   }
 
   // ------------------------------------------------------------------ orders

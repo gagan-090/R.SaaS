@@ -24,6 +24,7 @@ class HubHost {
   SyncWorker? _worker;
   RelayClient? _relay;
   HubAnnouncer? _announcer;
+  PeerSync? _peers;
   PairingPayload? pairing;
   String? localDeviceToken;
   String? fingerprint;
@@ -47,7 +48,7 @@ class HubHost {
     }
     fingerprint = tls.fingerprint;
     final cloud = CloudClient(c.cloudUrl, c.cloudDeviceToken);
-    _worker = SyncWorker(_db!, _hub!, cloud, addresses: addresses);
+    _worker = SyncWorker(_db!, _hub!, cloud, addresses: addresses, certFingerprint: fingerprint);
     // First start: wait for the menu, staff and license. After that never wait for the internet: the device opens at
     // once with what it has (billing works offline) and the sync worker pulls changes and bill history in the background.
     if (await _db!.getMeta('config_cursor') == null) {
@@ -73,6 +74,8 @@ class HubHost {
       return {'restaurantId': tenant['id'], 'branchId': c.branchId, 'hubId': h['deviceId'], 'floorName': h['floorName'], 'port': port};
     });
     await _announcer!.start();
+    // other floors' main devices on this network (Setup C): see their orders with the internet down
+    _peers = PeerSync(_hub!, port: port)..start();
     if (localDeviceToken == null) {
       localDeviceToken = await _hub!.registerSelf('This hub (${Platform.localHostname})', Platform.isWindows ? 'windows' : 'android');
     } else {
@@ -129,6 +132,8 @@ class HubHost {
     _relay = null;
     _announcer?.stop();
     _announcer = null;
+    _peers?.stop();
+    _peers = null;
     _worker?.stop();
     await _server?.stop();
     await _db?.close();

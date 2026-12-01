@@ -44,6 +44,7 @@ const DevicesBody = z.object({
     user: z.object({ id: z.string().max(64), name: z.string().max(120), roles: z.array(z.string().max(40)).max(10) }).nullable(),
     signedInAt: z.string().max(40).nullable(), signedIn: z.boolean(),
   })).max(200),
+  certFingerprint: z.string().regex(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/).optional(),
   addresses: z.array(z.string().regex(/^\d{1,3}(\.\d{1,3}){3}$/)).max(10).optional(),
 });
 const PromotionCodeBody = z.object({ requestId: z.string().uuid(), codeHash: z.string().regex(/^[0-9a-f]{64}$/) });
@@ -117,7 +118,7 @@ export class SyncController {
   @HttpCode(200)
   @ApiBody(apiBody(DevicesBody))
   async devices(@Headers('x-device-token') token: string | undefined, @Body(zbody(DevicesBody)) b: z.infer<typeof DevicesBody>) {
-    return this.sync.reportDevices(await this.sync.authenticateDevice(token), b.devices, b.addresses);
+    return this.sync.reportDevices(await this.sync.authenticateDevice(token), b.devices, b.addresses, b.certFingerprint);
   }
 
   @Public()

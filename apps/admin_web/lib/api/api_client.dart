@@ -346,6 +346,9 @@ class ApiClient {
   Future<void> setMyPin(String pin) async => _send('PUT', '/me/pin', body: {'pin': pin});
 
   Future<List<dynamic>> devices() async => await _send('GET', '/devices') as List<dynamic>;
+  Future<List<dynamic>> floorRules() async => await _send('GET', '/devices/floor-rules') as List<dynamic>;
+  Future<Json> setFloorRules(String branchId, bool staffAnyFloor) async =>
+      await _send('PATCH', '/devices/floor-rules', body: {'branchId': branchId, 'staffAnyFloor': staffAnyFloor}) as Json;
   Future<Json> revokeDevice(String id, String reason) async => await _send('POST', '/devices/$id/revoke', body: {'reason': reason}) as Json;
   Future<Json> makeHub(String id) async => await _send('POST', '/devices/${Uri.encodeComponent(id)}/make-hub', body: const {}) as Json;
 

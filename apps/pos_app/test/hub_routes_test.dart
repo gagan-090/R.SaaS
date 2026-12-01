@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -254,6 +255,81 @@ void main() {
     });
   });
 
+  group('a waiter walks to another floor (one main device per floor)', () {
+    test('this floor\'s main device is not here but another floor\'s is: the device moves there, keeping the sign-in', () async {
+      final roamed = <(String, String?)>[];
+      final api = HttpHubApi(
+        baseUrl: lan1,
+        deviceToken: 'dev',
+        certFingerprint: 'AA:BB',
+        peers: const ['CC:DD'],
+        onRoutes: (_, _) {},
+        onRoam: (h, sp) async {
+          roamed.add((h.host, sp));
+          return true;
+        },
+        scan: () async => [
+          (host: '10.1.0.5', port: 8443, fingerprint: 'EE:FF', info: const <String, dynamic>{}), // not one of ours
+          (host: '10.1.0.7', port: 8443, fingerprint: 'CC:DD', info: const <String, dynamic>{}),
+        ],
+        client: MockClient((r) async {
+          if (r.url.path.endsWith('/session/login')) return json({'sessionToken': 's1', 'sessionPass': 'pass-1', 'user': {'id': 'u'}});
+          throw http.ClientException('No route to host');
+        }),
+      );
+      api.sessionPass = 'pass-1';
+      await expectLater(api.state(), throwsA(isA<HubApiException>()));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(roamed, [('10.1.0.7', 'pass-1')]);
+    });
+
+    test('while connected it learns the other floors\' main devices and a fresh pass', () async {
+      (List<String>, String?)? got;
+      final api = HttpHubApi(
+        baseUrl: lan1,
+        deviceToken: 'dev',
+        certFingerprint: 'AA:BB',
+        onRoutes: (_, _) {},
+        onPeers: (p, pass) => got = (p, pass),
+        scan: () async => const [],
+        client: MockClient((r) async {
+          if (r.url.path.endsWith('/pairing/info')) {
+            return json({'certFingerprint': 'AA:BB', 'peers': [{'fingerprint': 'CC:DD', 'floorName': 'First floor'}, {'floorName': 'no cert yet'}]});
+          }
+          if (r.url.path.endsWith('/pairing/pass')) return json({'devicePass': 'dp-2'});
+          return json({'ok': true});
+        }),
+      );
+      await api.state();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(got!.$1, ['CC:DD']);
+      expect(got!.$2, 'dp-2');
+    });
+
+    test('the move: new main device saved, the person stays signed in there', () async {
+      final store = MemoryDeviceStore(const DeviceSetup(hubBaseUrl: lan1, deviceToken: 'old', fingerprint: 'AA:BB', devicePass: 'dp-1', peers: ['CC:DD']));
+      final sent = <Map<String, dynamic>>[];
+      final c = ProviderContainer(overrides: [
+        deviceStoreProvider.overrideWithValue(store),
+        roamHttpProvider.overrideWithValue((fp) => MockClient((r) async {
+              expect(fp, 'CC:DD');
+              sent.add(jsonDecode(r.body) as Map<String, dynamic>);
+              return json({'deviceId': 'd1', 'deviceToken': 'new-token', 'devicePass': 'dp-2', 'sessionToken': 'sess-new'}, 201);
+            })),
+      ]);
+      addTearDown(c.dispose);
+      await c.read(setupProvider.future);
+      final ok = await c.read(setupProvider.notifier).roam((host: '10.1.0.7', port: 8443, fingerprint: 'CC:DD', info: const <String, dynamic>{}), 'sp-1');
+      expect(ok, isTrue);
+      expect(sent.single, {'devicePass': 'dp-1', 'sessionPass': 'sp-1'});
+      expect(store.value!.hubBaseUrl, 'https://10.1.0.7:8443/hub/v1');
+      expect(store.value!.deviceToken, 'new-token');
+      expect(store.value!.devicePass, 'dp-2');
+      expect(store.value!.peers, ['AA:BB']); // and back again later
+      expect(c.read(hubApiProvider)!.sessionToken, 'sess-new');
+    });
+  });
+
   test('one address and no relay: requests go straight to it, as before', () async {
     final seen = <String>[];
     final api = HttpHubApi(baseUrl: lan1, deviceToken: 'dev', client: MockClient((r) async {
@@ -265,10 +341,12 @@ void main() {
   });
 
   test('the learned routes are kept with the device setup', () {
-    const s = DeviceSetup(hubBaseUrl: lan1, deviceToken: 't', fingerprint: 'AA:BB', altUrls: [lan2], relayUrl: relay);
+    const s = DeviceSetup(hubBaseUrl: lan1, deviceToken: 't', fingerprint: 'AA:BB', altUrls: [lan2], relayUrl: relay, devicePass: 'dp', peers: ['CC:DD']);
     final back = DeviceSetup.fromJson(jsonDecode(jsonEncode(s.toJson())) as Map<String, dynamic>);
     expect(back.altUrls, [lan2]);
     expect(back.relayUrl, relay);
+    expect(back.devicePass, 'dp');
+    expect(back.peers, ['CC:DD']);
     final old = DeviceSetup.fromJson({'hubBaseUrl': lan1, 'deviceToken': 't'});
     expect(old.altUrls, isEmpty);
     expect(old.relayUrl, isNull);

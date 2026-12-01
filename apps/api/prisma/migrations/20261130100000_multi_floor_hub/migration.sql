@@ -11,3 +11,8 @@ ALTER TABLE "users" ADD COLUMN "assigned_floor_id" UUID;
 -- Ordering and origin of hub events (hybrid logical clock string, and the floor of the main device that wrote it).
 ALTER TABLE "sync_events" ADD COLUMN "hlc" TEXT;
 ALTER TABLE "sync_events" ADD COLUMN "floor_id" UUID;
+-- Shared by the branch's main devices only (never sent to phones): signs the pass that lets a phone move to another
+-- floor's main device without signing in again, and authenticates main devices syncing with each other on the LAN.
+ALTER TABLE "branches" ADD COLUMN "hub_key" TEXT;
+-- The main device's own certificate fingerprint, so phones and other main devices can trust it on another floor.
+ALTER TABLE "devices" ADD COLUMN "cert_fingerprint" TEXT;

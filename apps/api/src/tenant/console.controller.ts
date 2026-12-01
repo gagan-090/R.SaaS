@@ -15,6 +15,7 @@ import { LicenseService } from '../licensing/license.service';
 import { SyncService } from '../sync/sync.service';
 import { BrandingBody, DEFAULT_BRANDING, decodeImage, effectiveBranding, ImageBody } from './branding';
 
+const FloorRulesBody = z.object({ branchId: z.string().uuid(), staffAnyFloor: z.boolean() });
 const Pin = z.string().superRefine((p, ctx) => {
   const problem = pinProblem(p);
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
@@ -401,7 +402,7 @@ export class ConsoleController {
         const lan = d.isHub && !d.revokedAt ? ((d.lanDevices as Lan[] | null) ?? []) : [];
         const self = lan.find((l) => l.self);
         out.push({
-          id: d.id, name: d.name, platform: d.platform, isHub: d.isHub, pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt, revokedAt: d.revokedAt, branch, online,
+          id: d.id, name: d.name, platform: d.platform, isHub: d.isHub, floorId: d.floorId, isPrimary: d.isPrimary, pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt, revokedAt: d.revokedAt, branch, online,
           user: self?.user ?? null, signedIn: self?.signedIn ?? false, signedInAt: self?.signedInAt ?? null,
         });
         // terminals signed in to this hub over Wi-Fi (Professional / Premium): listed under it, managed on the hub
@@ -417,6 +418,31 @@ export class ConsoleController {
         }
       }
       return out;
+    });
+  }
+
+  /** "Staff can work on any floor" (one main device per floor): a phone moves to the floor's main device by itself. */
+  @RequirePermissions('device.manage')
+  @Get('devices/floor-rules')
+  floorRules(@CurrentActor() a: Actor) {
+    return this.t(a, async (tx) => (await tx.branch.findMany({ select: { id: true, name: true, settings: true } }))
+      .map((b) => ({ branchId: b.id, name: b.name, staffAnyFloor: (b.settings as { staffAnyFloor?: boolean } | null)?.staffAnyFloor !== false })));
+  }
+
+  @RequirePermissions('device.manage')
+  @Audited('device.floor_rules')
+  @Patch('devices/floor-rules')
+  @ApiBody(apiBody(FloorRulesBody))
+  async setFloorRules(@CurrentActor() a: Actor, @Body(zbody(FloorRulesBody)) b: z.infer<typeof FloorRulesBody>, @AuditCtx() audit: AuditDetails) {
+    return this.t(a, async (tx) => {
+      const branch = await tx.branch.findUnique({ where: { id: b.branchId } });
+      if (!branch) throw notFound('Branch');
+      if (a.branchIds.length && !a.branchIds.includes(branch.id)) throw forbidden('branch_scope', 'Not your branch');
+      const before = (branch.settings as { staffAnyFloor?: boolean } | null)?.staffAnyFloor !== false;
+      // the branch row's config sequence moves, so its main devices pull the new rule
+      await tx.branch.update({ where: { id: branch.id }, data: { settings: { ...((branch.settings as object | null) ?? {}), staffAnyFloor: b.staffAnyFloor } } });
+      Object.assign(audit, { branchId: branch.id, objectType: 'branch', objectId: branch.id, before: { staffAnyFloor: before }, after: { staffAnyFloor: b.staffAnyFloor } });
+      return { branchId: branch.id, staffAnyFloor: b.staffAnyFloor };
     });
   }
 

@@ -51,6 +51,8 @@ class _DevicesScreenState extends ConsumerState<DevicesScreen> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             // with a hub in place the device list comes first; a new restaurant sees the setup steps first
             if (hub == null) ...[howTo, const SizedBox(height: HPSpace.lg)],
+            // one main device per floor: may staff take their phone to another floor?
+            if (active.where((d) => d['isHub'] == true && d['floorId'] != null).isNotEmpty) ...[const _FloorRules(), const SizedBox(height: HPSpace.lg)],
             if (active.isNotEmpty)
               Card(
                 child: Column(children: [
@@ -164,6 +166,47 @@ class _DeviceRow extends StatelessWidget {
             ]),
     );
   }
+}
+
+class _FloorRules extends ConsumerStatefulWidget {
+  const _FloorRules();
+  @override
+  ConsumerState<_FloorRules> createState() => _FloorRulesState();
+}
+
+class _FloorRulesState extends ConsumerState<_FloorRules> {
+  List<Json>? _rules;
+
+  @override
+  void initState() {
+    super.initState();
+    ref.read(apiProvider).floorRules().then((r) {
+      if (mounted) setState(() => _rules = r.cast<Json>());
+    }).catchError((Object _) {});
+  }
+
+  Future<void> _set(Json r, bool v) async {
+    try {
+      await ref.read(apiProvider).setFloorRules(r['branchId'] as String, v);
+      setState(() => r['staffAnyFloor'] = v);
+    } on ApiException catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Card(
+        child: Column(children: [
+          for (final r in _rules ?? const <Json>[])
+            SwitchListTile(
+              key: Key('staff-any-floor-${r['branchId']}'),
+              value: r['staffAnyFloor'] == true,
+              onChanged: (v) => _set(r, v),
+              title: Text('Staff can work on any floor${(_rules?.length ?? 0) > 1 ? ' · ${r['name']}' : ''}'),
+              subtitle: const Text('A phone taken to another floor connects to that floor\'s main device by itself, still signed in. Turn off to keep staff on their own floor.'),
+            ),
+        ]),
+      );
 }
 
 class _HowTo extends StatelessWidget {

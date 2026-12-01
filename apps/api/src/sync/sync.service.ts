@@ -172,14 +172,27 @@ export class SyncService {
       ]);
       // which floors this main device writes for (sent whole on every pull: it changes when a floor gets its own)
       const [hubs, primary, allFloors] = await Promise.all([
-        tx.device.findMany({ where: { branchId: dev.branchId, ...ACTIVE_HUB }, select: { id: true, name: true, floorId: true } }),
+        tx.device.findMany({ where: { branchId: dev.branchId, ...ACTIVE_HUB }, select: { id: true, name: true, floorId: true, certFingerprint: true, lastKnownIps: true } }),
         this.primaryHub(tx, dev.branchId),
         tx.floor.findMany({ where: { branchId: dev.branchId }, select: { id: true, name: true, code: true } }),
       ]);
       const myFloor = allFloors.find((f) => f.id === me?.floorId);
+      // with several main devices: the branch key they share, and whether staff may move between floors
+      const multi = hubs.length > 1 || !!me?.floorId;
+      const branchRow = multi ? await tx.branch.findUniqueOrThrow({ where: { id: dev.branchId }, select: { hubKey: true, settings: true } }) : null;
+      let branchKey = branchRow?.hubKey ?? null;
+      if (branchRow && !branchKey) {
+        branchKey = randomToken(32);
+        await tx.branch.update({ where: { id: dev.branchId }, data: { hubKey: branchKey } });
+      }
       const hub = {
+        branchKey, staffAnyFloor: (branchRow?.settings as { staffAnyFloor?: boolean } | null)?.staffAnyFloor !== false,
         deviceId: dev.deviceId, floorId: myFloor?.id ?? null, floorName: myFloor?.name ?? null, floorCode: myFloor?.code ?? null,
         isPrimary: primary?.id === dev.deviceId,
+        // every other main device of the branch (also one for all floors): phones may move to it, main devices sync with it
+        peers: hubs.filter((h) => h.id !== dev.deviceId).map((h) => ({
+          hubId: h.id, floorId: h.floorId, floorName: allFloors.find((f) => f.id === h.floorId)?.name ?? null, name: h.name, fingerprint: h.certFingerprint, addresses: h.lastKnownIps,
+        })),
         floorHubs: hubs.filter((h) => h.floorId && h.id !== dev.deviceId).map((h) => ({ floorId: h.floorId, name: h.name })),
       };
       // the highest invoice number this branch has used per financial year, so a new or reinstalled main device
@@ -246,9 +259,9 @@ export class SyncService {
   }
 
   /** The hub's report of its Wi-Fi terminals (and who is signed in on each, itself included) for the console. */
-  async reportDevices(dev: DeviceCtx, devices: LanDevice[], addresses?: string[]) {
+  async reportDevices(dev: DeviceCtx, devices: LanDevice[], addresses?: string[], certFingerprint?: string) {
     await this.db.tenant(dev.tenantId, (tx) =>
-      tx.device.update({ where: { id: dev.deviceId }, data: { lanDevices: devices as unknown as Prisma.InputJsonValue, lanReportedAt: new Date(), ...(addresses ? { lastKnownIps: addresses } : {}) } }));
+      tx.device.update({ where: { id: dev.deviceId }, data: { lanDevices: devices as unknown as Prisma.InputJsonValue, lanReportedAt: new Date(), ...(addresses ? { lastKnownIps: addresses } : {}), ...(certFingerprint ? { certFingerprint } : {}) } }));
     return { ok: true };
   }
 

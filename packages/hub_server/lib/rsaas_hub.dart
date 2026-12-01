@@ -5,6 +5,7 @@ export 'src/db.dart';
 export 'src/discovery.dart';
 export 'src/hub_service.dart';
 export 'src/license.dart';
+export 'src/peer.dart';
 export 'src/permissions.dart';
 export 'src/pin.dart';
 export 'src/printing.dart';

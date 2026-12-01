@@ -88,13 +88,15 @@ String newIdempotencyKey() {
 /// Routes it learns from the hub (`/pairing/info`) or finds again after the hub's IP changed go to [onRoutes].
 class HttpHubApi extends HubApi {
   HttpHubApi({required this.baseUrl, required this.deviceToken, String? certFingerprint, http.Client? client, List<String> alternates = const [],
-      String? relayUrl, this.onRoutes, Future<List<ProbedHub>> Function()? scan, Future<bool> Function(bool on)? wifi})
+      String? relayUrl, this.onRoutes, Future<List<ProbedHub>> Function()? scan, Future<bool> Function(bool on)? wifi,
+      List<String> peers = const [], this.onPeers, this.onRoam})
       : _fingerprint = certFingerprint,
         _http = client ?? pinnedHttpClient(certFingerprint),
         _lan = {baseUrl, ...alternates}.toList(),
         _relay = relayUrl,
         _scan = scan ?? probeHubs,
-        _wifi = wifi ?? useWifi;
+        _wifi = wifi ?? useWifi,
+        _peers = {...peers};
 
   final String baseUrl; // https://192.168.1.10:8443/hub/v1
   final String deviceToken;
@@ -103,6 +105,17 @@ class HttpHubApi extends HubApi {
   final List<String> _lan;
   String? _relay; // https://api.example.com/api/v1/relay/b/<branchId>/hub/v1
   final void Function(List<String> lan, String? relay)? onRoutes;
+
+  /// One main device per floor: the other floors' main devices (certificates) and this device's pass to them.
+  final Set<String> _peers;
+  final void Function(List<String> peers, String? devicePass)? onPeers;
+
+  /// This main device is not on this Wi-Fi but another floor's is: move there (true when it worked).
+  final Future<bool> Function(ProbedHub hub, String? sessionPass)? onRoam;
+  bool _roaming = false;
+
+  /// From the sign-in: keeps the person signed in when the device moves to another floor's main device.
+  String? sessionPass;
   final Future<List<ProbedHub>> Function() _scan;
 
   String? _active;
@@ -222,6 +235,19 @@ class HttpHubApi extends HubApi {
         }
       }
       if (changed) onRoutes!(List.unmodifiable(_lan.where((u) => u != baseUrl)), _relay);
+      // the other floors' main devices, and a fresh pass to them
+      final peers = [for (final p in (j['peers'] as List? ?? const [])) if (p is Map && p['fingerprint'] is String) p['fingerprint'] as String];
+      if (onPeers != null && (peers.isNotEmpty || _peers.isNotEmpty)) {
+        String? pass;
+        try {
+          final r = await _http.get(Uri.parse('$base/pairing/pass'), headers: _h).timeout(const Duration(seconds: 10));
+          if (r.statusCode == 200) pass = (jsonDecode(r.body) as Map)['devicePass'] as String?;
+        } catch (_) {}
+        _peers
+          ..clear()
+          ..addAll(peers);
+        onPeers!(peers, pass);
+      }
     } catch (_) {
       _learned = false; // try again on the next connection
     }
@@ -236,7 +262,19 @@ class HttpHubApi extends HubApi {
     if (last != null && DateTime.now().difference(last) < const Duration(seconds: 20)) return;
     _scannedAt = DateTime.now();
     try {
-      for (final h in await _scan()) {
+      final found = await _scan();
+      if (!found.any((h) => h.fingerprint == fp) && onRoam != null && !_roaming) {
+        // the waiter walked to another floor: move to that floor's main device (only one the cloud listed)
+        for (final h in found.where((h) => _peers.contains(h.fingerprint))) {
+          _roaming = true;
+          try {
+            if (await onRoam!(h, sessionPass)) return;
+          } finally {
+            _roaming = false;
+          }
+        }
+      }
+      for (final h in found) {
         if (h.fingerprint != fp) {
           // never connect to it; only say so when it claims to be the same branch
           final branch = h.info['branchId'];
@@ -324,6 +362,7 @@ class HttpHubApi extends HubApi {
   Future<Json> login(String userId, String pin) async {
     final r = await _send('POST', '/session/login', body: {'userId': userId, 'pin': pin}) as Json;
     sessionToken = r['sessionToken'] as String;
+    sessionPass = r['sessionPass'] as String?;
     return r;
   }
 
@@ -494,8 +533,9 @@ Future<String> claimPairing(PairingPayload p, {required String deviceName, requi
 
 /// A device that joined the main device: where the hub is, the pinned certificate and this device's token.
 class JoinedHub {
-  const JoinedHub({required this.baseUrl, required this.deviceToken, required this.fingerprint, this.restaurant, this.userName});
+  const JoinedHub({required this.baseUrl, required this.deviceToken, required this.fingerprint, this.restaurant, this.userName, this.devicePass});
   final String baseUrl, deviceToken, fingerprint;
+  final String? devicePass;
   final String? restaurant, userName;
 }
 
@@ -543,7 +583,7 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
       if (res.statusCode == 201) {
         // an older main device has no preview and joined at once
         return JoinedHub(baseUrl: 'https://${h.host}:${h.port}/hub/v1', deviceToken: body['deviceToken'] as String, fingerprint: h.fingerprint,
-            restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?);
+            restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?, devicePass: body['devicePass'] as String?);
       }
       if (res.statusCode == 200) {
         mine.add(h);
@@ -567,7 +607,7 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
     final body = res.body.isEmpty ? const {} : jsonDecode(res.body) as Map;
     if (res.statusCode == 201) {
       return JoinedHub(baseUrl: base, deviceToken: body['deviceToken'] as String, fingerprint: h.fingerprint,
-          restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?);
+          restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?, devicePass: body['devicePass'] as String?);
     }
     last = HubApiException(res.statusCode, '${body['code']}', '${body['message'] ?? 'Could not join the main device'}');
     // another restaurant's main device on a shared Wi-Fi does not know this person: try the next one

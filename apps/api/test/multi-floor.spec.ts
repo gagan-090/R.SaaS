@@ -47,6 +47,18 @@ describe('multi-floor main devices', () => {
     const pf = await pull(f1.deviceToken);
     expect(pf.hub).toMatchObject({ floorId: first.id, floorCode: 'F1', isPrimary: false, floorHubs: [{ floorId: ground.id }] });
 
+    // the main devices share a branch key (never in the single-device case) and see each other's certificate
+    expect(pg.hub.branchKey).toEqual(expect.any(String));
+    expect(pf.hub.branchKey).toBe(pg.hub.branchKey);
+    expect(pg.hub.staffAnyFloor).toBe(true);
+    const fp = Array.from({ length: 32 }, () => 'AB').join(':');
+    await t.http().post(api('/sync/devices')).set('X-Device-Token', f1.deviceToken).send({ devices: [], addresses: ['192.168.2.7'], certFingerprint: fp }).expect(200);
+    expect((await pull(g.deviceToken)).hub.peers).toEqual([expect.objectContaining({ hubId: f1.deviceId, floorId: first.id, floorName: 'First floor', fingerprint: fp, addresses: ['192.168.2.7'] })]);
+    // the owner can keep staff on their own floor
+    await t.http().patch(api('/devices/floor-rules')).set(auth(R.ownerToken)).send({ branchId: R.branchId, staffAnyFloor: false }).expect(200);
+    expect((await pull(g.deviceToken)).hub.staffAnyFloor).toBe(false);
+    expect((await t.http().get(api('/devices/floor-rules')).set(auth(R.ownerToken)).expect(200)).body).toEqual([expect.objectContaining({ staffAnyFloor: false })]);
+
     // one relay per branch: the first floor's main device may not take it
     await t.http().post(api('/relay/hub/poll')).set('X-Device-Token', f1.deviceToken).expect(401);
 
@@ -83,6 +95,6 @@ describe('multi-floor main devices', () => {
     const { first, register } = await restaurant(PRO);
     expect((await register({ floorId: first.id }).expect(403)).body.code).toBe('feature_not_in_plan');
     const hub = (await register({}).expect(201)).body;
-    expect((await pull(hub.deviceToken)).hub).toMatchObject({ floorId: null, isPrimary: true, floorHubs: [] });
+    expect((await pull(hub.deviceToken)).hub).toMatchObject({ floorId: null, isPrimary: true, floorHubs: [], peers: [], branchKey: null });
   });
 });

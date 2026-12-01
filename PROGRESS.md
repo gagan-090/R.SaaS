@@ -589,3 +589,10 @@ Behind plan feature `multi_floor_hub` (add it to a plan in the Super Admin porta
 - Phase 4: orders carry their floor; writes on another floor's order/table refused; KOT + invoice series per floor; outbox events carry HLC, floorId, hubId.
 - Not done yet: mDNS, QR scanning on phones, cloud-registry IPs on the client, client-side offline queue, `created_by_device` on every record, hub-to-hub LAN sync, 86/inventory as events, cross-floor transfer handover, health screen / network check (Phases 5–7).
 Tests: api 185 passed (24 suites); hub_server 66 passed (1 skipped); pos_app 126 passed (10 skipped); admin_web 156 passed (18 skipped). Analyzers / tsc clean (one existing eslint error in staff.controller.ts `_actor`, not from this change).
+
+## Multi-floor: moving floors + floor-to-floor sync (2026-12-01)
+- A phone joined to one floor's main device that finds itself on another floor's Wi-Fi moves to that floor's main device by itself and stays signed in (device + session pass signed with the branch key). Owner switch "Staff can work on any floor" in the console (Hubs & devices).
+- Main devices on one network (Setup C) read each other's orders, KOTs and bills every 10 s; status per peer in /sync/status.
+- Cloud: branches.hub_key, devices.cert_fingerprint added to migration 20261130100000_multi_floor_hub (not yet applied anywhere before this push).
+- Still open: mDNS, QR scanning, asking the waiter when several other floors answer (first listed one is used), cross-floor table transfer, 86 / stock as events, health screen / network check.
+Tests: api 185 passed; hub_server 69 passed (1 skipped); pos_app 129 passed (10 skipped); admin_web 156 passed (18 skipped).

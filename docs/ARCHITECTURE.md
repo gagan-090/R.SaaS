@@ -109,6 +109,9 @@ main device its floor, floor code and the other floors' main devices on every pu
 read-only through the cloud history pull; writing them is refused (`other_floor`). Bills and KOTs use the floor code
 (`007B-F1/…`, `F1-12`). Events carry a hybrid logical clock. Phones find main devices by UDP announcement (port 8444)
 or the Wi-Fi scan and join their usual floor's one. Only the primary main device serves the cloud relay.
+A phone that walks to another floor's Wi-Fi moves to that floor's main device with a pass signed by the branch key
+(shared only by the branch's main devices) and stays signed in; the owner can turn this off. Main devices on one
+network read each other's events every 10 s (`/peer/events`); otherwise floors join up through the cloud.
 
 ## Hub off / failure cases
 

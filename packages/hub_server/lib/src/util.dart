@@ -95,6 +95,38 @@ class Hlc {
   }
 }
 
+/// A pass signed by a main device with the branch key all the branch's main devices share (HMAC-SHA256):
+/// `<base64url claims>.<base64url mac>`. Claims always carry `t` (type), `b` (branch) and `exp` (ISO time).
+String signPass(String key, Map<String, Object?> claims) {
+  final body = base64Url.encode(utf8.encode(jsonEncode(claims))).replaceAll('=', '');
+  final mac = Hmac(sha256, utf8.encode(key)).convert(utf8.encode(body)).bytes;
+  return '$body.${base64Url.encode(mac).replaceAll('=', '')}';
+}
+
+/// The claims of a valid, unexpired pass of [type] for [branchId], else null.
+Map<String, Object?>? verifyPass(String key, String? pass, String type, String branchId, DateTime now) {
+  final parts = (pass ?? '').split('.');
+  if (parts.length != 2) return null;
+  final want = base64Url.encode(Hmac(sha256, utf8.encode(key)).convert(utf8.encode(parts[0])).bytes).replaceAll('=', '');
+  if (!constantTimeEquals(want, parts[1])) return null;
+  try {
+    final c = (jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[0])))) as Map).cast<String, Object?>();
+    if (c['t'] != type || c['b'] != branchId || !DateTime.parse('${c['exp']}').isAfter(now)) return null;
+    return c;
+  } catch (_) {
+    return null;
+  }
+}
+
+bool constantTimeEquals(String a, String b) {
+  if (a.length != b.length) return false;
+  var d = 0;
+  for (var i = 0; i < a.length; i++) {
+    d |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+  }
+  return d == 0;
+}
+
 String sha256Hex(String s) => sha256.convert(utf8.encode(s)).toString();
 
 String randomToken([int bytes = 32]) => base64Url.encode(List<int>.generate(bytes, (_) => _rng.nextInt(256))).replaceAll('=', '');
