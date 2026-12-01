@@ -34,11 +34,11 @@ describe('multi-floor main devices', () => {
 
   it('the owner picks a floor; each floor gets one main device and its own series; only the primary serves the relay', async () => {
     const { R, ground, first, register } = await restaurant([...PRO, 'multi_floor_hub']);
+    const g = (await register({ floorId: ground.id, name: 'Ground POS' }).expect(201)).body;
+    // with a main device in place, the next one is asked for its floor
     const ask = (await register({}).expect(409)).body;
     expect(ask.code).toBe('floor_required');
-    expect(ask.details?.floors ?? ask.floors).toHaveLength(2);
-
-    const g = (await register({ floorId: ground.id, name: 'Ground POS' }).expect(201)).body;
+    expect(ask.floors).toEqual([expect.objectContaining({ id: ground.id, hubName: 'Ground POS' }), expect.objectContaining({ id: first.id, hubName: null })]);
     const f1 = (await register({ floorId: first.id, name: 'First POS' }).expect(201)).body;
     expect((await register({ floorId: first.id }).expect(409)).body.code).toBe('hub_exists');
 
@@ -96,6 +96,24 @@ describe('multi-floor main devices', () => {
     const f1 = (await register({ floorId: first.id }).expect(201)).body;
     expect((await pull(all.deviceToken)).hub).toMatchObject({ floorId: null, isPrimary: true, floorHubs: [{ floorId: first.id }] });
     expect((await pull(f1.deviceToken)).hub.isPrimary).toBe(false);
+  });
+
+  it('from the console, making a device the main device of one floor keeps the other floor\'s', async () => {
+    const { R, ground, first, register } = await restaurant([...PRO, 'multi_floor_hub']);
+    const g = (await register({ floorId: ground.id, name: 'Ground POS' }).expect(201)).body;
+    // a former main device (its own cloud link) is made the main device again: the owner is asked which floor
+    const spare = (await register({ floorId: first.id, name: 'Spare' }).expect(201)).body;
+    await register({ floorId: first.id, name: 'Upstairs', replace: true }).expect(201);
+    const ask = await t.http().post(api(`/devices/${spare.deviceId}/make-hub`)).set(auth(R.ownerToken)).send({}).expect(409);
+    expect(ask.body.code).toBe('floor_required');
+    await t.http().post(api(`/devices/${spare.deviceId}/make-hub`)).set(auth(R.ownerToken)).send({ floorId: first.id }).expect(200);
+    const hubs = await t.owner.device.findMany({ where: { branchId: R.branchId, isHub: true, revokedAt: null } });
+    expect(hubs.map((h) => [h.id, h.floorId]).sort()).toEqual([[g.deviceId, ground.id], [spare.deviceId, first.id]].sort());
+    // a main device moves to another floor: the console asks, then only that floor changes hands
+    expect((await t.http().post(api(`/devices/${g.deviceId}/make-hub`)).set(auth(R.ownerToken)).send({}).expect(409)).body.code).toBe('floor_required');
+    expect((await t.http().post(api(`/devices/${g.deviceId}/make-hub`)).set(auth(R.ownerToken)).send({ floorId: ground.id }).expect(409)).body.code).toBe('already_hub');
+    // the ground floor's main device still is one, and knows it
+    expect((await pull(g.deviceToken)).hub).toMatchObject({ isHub: true, floorId: ground.id });
   });
 
   it('without the feature: one main device for the branch, as before', async () => {

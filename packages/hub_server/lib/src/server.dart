@@ -92,7 +92,8 @@ class HubServer {
     r.get('/pairing/info', (Request q) async {
       final tenant = jsonDecode(await hub.db.getMeta('tenant') ?? '{}') as Map;
       final h = await hub.hubInfo();
-      return _json({'app': 'bhojmitra-hub', 'hubName': hubName, 'restaurant': tenant['name'], 'restaurantId': tenant['id'], 'branchId': hub.config.branchId,
+      // the name the owner gave it (Android calls every phone "localhost"); retired = another device took over
+      return _json({'app': 'bhojmitra-hub', 'hubName': h['name'] ?? hubName, 'retired': h['isHub'] == false, 'restaurant': tenant['name'], 'restaurantId': tenant['id'], 'branchId': hub.config.branchId,
         'branchCode': hub.config.branchCode, 'certFingerprint': certFingerprint, 'addresses': await addresses?.call() ?? const <String>[],
         'hubId': h['deviceId'], 'floorId': h['floorId'], 'floorName': h['floorName'], 'staffAnyFloor': h['staffAnyFloor'] != false,
         // the branch's other main devices: a phone that walks to their floor trusts only these certificates

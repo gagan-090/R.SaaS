@@ -123,6 +123,20 @@ void main() {
     });
   });
 
+  test('a main device the owner replaced takes no new devices and says so; it gives its own name, not "localhost"', () async {
+    final h = await Harness.start();
+    addTearDown(h.close);
+    await h.hub.applyConfig({'hub': {'deviceId': 'x', 'isHub': false, 'name': 'Ground cashier'}});
+    final r = await h.post('/pairing/staff-claim', body: {'email': 'ravi@demo.test', 'pin': Harness.pins[Harness.cashier], 'deviceName': 'p', 'platform': 'android'});
+    expect(r.status, 409);
+    expect(r.code, 'not_main_device');
+    final info = (await h.get('/pairing/info')).json;
+    expect(info['retired'], isTrue);
+    expect(info['hubName'], 'Ground cashier');
+    // its own staff keep working on it
+    expect((await h.post('/orders', session: await h.login(Harness.cashier), body: {'type': 'takeaway'})).status, 201);
+  });
+
   group('two floors: moving a phone and syncing on a shared network', () {
     late Harness g, f;
     const a = '01900000-0000-7000-8000-00000000ab01', b = '01900000-0000-7000-8000-00000000ab02';

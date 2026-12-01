@@ -8,10 +8,13 @@ import '../util/session_store.dart';
 const apiBaseUrl = String.fromEnvironment('API_BASE_URL', defaultValue: 'http://localhost:3000/api/v1');
 
 class ApiException implements Exception {
-  ApiException(this.status, this.code, this.message);
+  ApiException(this.status, this.code, this.message, [this.details = const {}]);
   final int status;
   final String code;
   final String message;
+
+  /// The rest of the error body (e.g. the floors to pick from for `floor_required`).
+  final Map<dynamic, dynamic> details;
   @override
   String toString() => message;
 }
@@ -66,7 +69,7 @@ class ApiClient {
     final decoded = res.body.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
     if (res.statusCode >= 400) {
       final m = decoded is Map ? decoded : const {};
-      throw ApiException(res.statusCode, '${m['code'] ?? 'http_${res.statusCode}'}', '${m['message'] ?? 'Request failed (${res.statusCode})'}');
+      throw ApiException(res.statusCode, '${m['code'] ?? 'http_${res.statusCode}'}', '${m['message'] ?? 'Request failed (${res.statusCode})'}', m);
     }
     return decoded;
   }
@@ -350,7 +353,8 @@ class ApiClient {
   Future<Json> setFloorRules(String branchId, bool staffAnyFloor) async =>
       await _send('PATCH', '/devices/floor-rules', body: {'branchId': branchId, 'staffAnyFloor': staffAnyFloor}) as Json;
   Future<Json> revokeDevice(String id, String reason) async => await _send('POST', '/devices/$id/revoke', body: {'reason': reason}) as Json;
-  Future<Json> makeHub(String id) async => await _send('POST', '/devices/${Uri.encodeComponent(id)}/make-hub', body: const {}) as Json;
+  Future<Json> makeHub(String id, {String? floorId, bool allFloors = false}) async =>
+      await _send('POST', '/devices/${Uri.encodeComponent(id)}/make-hub', body: {'floorId': ?floorId, if (allFloors) 'allFloors': true}) as Json;
 
   /// Base URL the POS app should use for "This device is the hub".
   String get baseUrl => _base;

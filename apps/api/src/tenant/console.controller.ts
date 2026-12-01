@@ -23,6 +23,8 @@ const Pin = z.string().superRefine((p, ctx) => {
 const MyPinBody = z.object({ pin: Pin });
 const CategoryPatch = z.object({ name: z.string().trim().min(1).max(60).optional(), sortOrder: z.number().int().optional(), active: z.boolean().optional() });
 const RevokeBody = z.object({ reason: z.string().trim().min(3).max(500) });
+// one main device per floor: which floor the device becomes the main device for (or all floors)
+const MakeHubBody = z.object({ floorId: z.string().uuid().optional(), allFloors: z.boolean().optional() });
 const DashboardQuery = z.object({
   range: z.enum(['today', '7d', '30d']).optional(),
   days: z.coerce.number().int().min(1).max(31).optional(), // legacy: same as range=Nd
@@ -473,18 +475,21 @@ export class ConsoleController {
   @Audited('device.make_hub')
   @Post('devices/:id/make-hub')
   @HttpCode(200)
-  async makeHub(@CurrentActor() a: Actor, @Param('id') id: string, @AuditCtx() audit: AuditDetails) {
+  @ApiBody(apiBody(MakeHubBody))
+  async makeHub(@CurrentActor() a: Actor, @Param('id') id: string, @Body(zbody(MakeHubBody)) b: z.infer<typeof MakeHubBody>, @AuditCtx() audit: AuditDetails) {
     const lanId = id.startsWith('lan:') ? id.slice(4) : null;
     return this.t(a, async (tx) => {
       if (!lanId) {
         if (!/^[0-9a-f-]{36}$/.test(id)) throw notFound('Device');
         const d = await tx.device.findUnique({ where: { id } });
         if (!d || d.revokedAt) throw notFound('Device');
-        if (d.isHub) throw conflict('already_hub', `${d.name} is already the main device`);
-        // it takes back its own floor (or the whole branch)
-        const isPrimary = await this.sync.demoteHubs(tx, d.branchId, d.floorId);
-        await tx.device.update({ where: { id }, data: { isHub: true, isPrimary } });
-        Object.assign(audit, { branchId: d.branchId, objectType: 'device', objectId: id, after: { isHub: true } });
+        // with several floors the owner picks which floor it serves; only that floor's main device is replaced. A main
+        // device can also be moved to another floor this way.
+        const { floor } = await this.sync.hubSlot(tx, a.tenantId!, d.branchId, b.floorId, b.allFloors);
+        if (d.isHub && (floor?.id ?? null) === d.floorId) throw conflict('already_hub', `${d.name} is already the main device${floor ? ` for ${floor.name}` : ''}`);
+        const isPrimary = (await this.sync.demoteHubs(tx, d.branchId, floor?.id ?? null)) || (d.isHub && d.isPrimary);
+        await tx.device.update({ where: { id }, data: { isHub: true, isPrimary, floorId: floor?.id ?? null } });
+        Object.assign(audit, { branchId: d.branchId, objectType: 'device', objectId: id, after: { isHub: true, floorId: floor?.id ?? null } });
         return { id, status: 'done', name: d.name };
       }
       const hubs = await tx.device.findMany({ where: { isHub: true, revokedAt: null } });
@@ -492,7 +497,8 @@ export class ConsoleController {
       const hub = hubs.find((h) => ((h.lanDevices as Lan[] | null) ?? []).some((l) => l.id === lanId && !l.self));
       if (!hub) throw notFound('Device');
       const lan = ((hub.lanDevices as Lan[]) ?? []).find((l) => l.id === lanId)!;
-      const promotion = { requestId: uuidv7(), lanDeviceId: lanId, name: lan.name, expiresAt: new Date(Date.now() + 15 * 60_000).toISOString() };
+      const { floor } = await this.sync.hubSlot(tx, a.tenantId!, hub.branchId, b.floorId, b.allFloors);
+      const promotion = { requestId: uuidv7(), lanDeviceId: lanId, name: lan.name, expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(), floorId: floor?.id ?? null };
       await tx.device.update({ where: { id: hub.id }, data: { promotion } });
       Object.assign(audit, { branchId: hub.branchId, objectType: 'device', objectId: hub.id, after: { promoting: lan.name } });
       return { id, status: 'pending', name: lan.name, via: hub.name };

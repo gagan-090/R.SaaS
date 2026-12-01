@@ -142,6 +142,16 @@ class HubService {
     return !((h['floorHubs'] as List?) ?? const []).any((x) => x is Map && x['floorId'] == floorId);
   }
 
+  /// The owner made another device the main device (for this floor, or for every floor): this one keeps its own
+  /// orders and keeps uploading them, but no new device may join it.
+  Future<bool> retired() async => (await hubInfo())['isHub'] == false;
+
+  Future<void> _notRetired() async {
+    if (await retired()) {
+      throw conflict('not_main_device', 'This device is no longer the main device. Open BhojMitra on the new main device and join that one.');
+    }
+  }
+
   Future<HubError> _otherFloor(String? floorId, [String doing = 'Orders here']) async {
     final f = floorId == null ? null : await db.selectOne('SELECT name FROM floors WHERE id = ?', [floorId]);
     return conflict('other_floor', '$doing belong to ${f?['name'] ?? 'another floor'}. Use a device joined to that floor\'s main device.');
@@ -220,6 +230,7 @@ class HubService {
         if (row == null || row['used_at'] != null || DateTime.parse(row['expires_at']! as String).isBefore(clock())) {
           throw unauthorized('invalid_pairing_code', 'Pairing code is invalid, used or expired');
         }
+        await _notRetired();
         await _checkNewDevice(platform);
         await db.execute('UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?', [nowIso(clock()), sha256Hex(code)]);
         return _addDevice(name, platform);
@@ -267,6 +278,7 @@ class HubService {
           throw unauthorized('invalid_credentials', 'Wrong email or PIN, or this person is not on this restaurant\'s staff list.');
         }
         _joinFailures.remove(key);
+        await _notRetired();
         final user = {'id': u['id'], 'name': u['name'], 'assignedFloorId': u['assigned_floor_id']};
         if (preview) return {'user': user};
         await _checkNewDevice(platform);
@@ -378,6 +390,7 @@ class HubService {
   /// its pass, keeps its id, and the person signed in on it stays signed in. The owner can turn this off.
   Future<Map<String, Object?>> roam(String? devicePassIn, String? sessionPassIn) => _tx(() async {
         final h = await hubInfo();
+        await _notRetired();
         final key = h['branchKey'] as String?;
         if (key == null) throw forbidden('roaming_off', 'Join this main device with your email and PIN.');
         if (h['staffAnyFloor'] == false) {

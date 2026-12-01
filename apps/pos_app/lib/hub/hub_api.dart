@@ -572,6 +572,12 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
     throw HubApiException(0, 'hub_unreachable', unreachableHint(only, port, why));
   }
   HubApiException? last;
+  // a main device the owner replaced still answers, but takes no new devices
+  final current = hubs.where((h) => h.info['retired'] != true).toList();
+  if (hubs.isNotEmpty && current.isEmpty) {
+    throw HubApiException(409, 'not_main_device', 'The device found on this Wi-Fi is no longer the main device. Open BhojMitra on the new main device, then try again.');
+  }
+  hubs = current;
   if (hubs.length > 1) {
     // whose email + PIN is it, and which floor do they work on? (nothing is added on the main devices yet)
     final mine = <ProbedHub>[];

@@ -60,10 +60,23 @@ class _DevicesScreenState extends ConsumerState<DevicesScreen> {
                     if (i > 0) const Divider(indent: 72),
                     _DeviceRow(
                       device: d,
-                      onMakeHub: d['isHub'] == true || d['becomingHub'] == true
+                      // a main device itself: with several of them it can be moved to another floor
+                      onMakeHub: d['becomingHub'] == true || (d['isHub'] == true && active.where((x) => x['isHub'] == true).length < 2)
                           ? null
                           : () async {
                               final lan = d['lan'] == true;
+                              if (d['isHub'] == true) {
+                                final pick = await _pickFloor(context, await _floorsFor(api, d['id'] as String));
+                                if (pick == null) return;
+                                try {
+                                  await api.makeHub(d['id'] as String, floorId: pick == '*' ? null : pick, allFloors: pick == '*');
+                                  if (context.mounted) showDone(context, '${d['name']} moved');
+                                  setState(() => _reload++);
+                                } catch (e) {
+                                  if (context.mounted) showError(context, e);
+                                }
+                                return;
+                              }
                               if (!await confirm(context,
                                   title: 'Make ${d['name']} the main device?',
                                   message: lan
@@ -74,7 +87,16 @@ class _DevicesScreenState extends ConsumerState<DevicesScreen> {
                                 return;
                               }
                               try {
-                                final r = await api.makeHub(d['id'] as String);
+                                Json r;
+                                try {
+                                  r = await api.makeHub(d['id'] as String);
+                                } on ApiException catch (e) {
+                                  // one main device per floor: which floor does it serve? Only that floor's main device changes.
+                                  if (e.code != 'floor_required' || !context.mounted) rethrow;
+                                  final pick = await _pickFloor(context, [for (final f in (e.details['floors'] as List? ?? const [])) (f as Map).cast<String, dynamic>()]);
+                                  if (pick == null) return;
+                                  r = await api.makeHub(d['id'] as String, floorId: pick == '*' ? null : pick, allFloors: pick == '*');
+                                }
                                 if (context.mounted) {
                                   showDone(context, r['status'] == 'pending' ? 'Asked ${d['name']} to become the main device' : '${d['name']} is the main device now');
                                 }
@@ -167,6 +189,36 @@ class _DeviceRow extends StatelessWidget {
     );
   }
 }
+
+/// The floors to pick from (the server lists them with each floor's main device when asked without one).
+Future<List<Json>> _floorsFor(ApiClient api, String deviceId) async {
+  try {
+    await api.makeHub(deviceId);
+  } on ApiException catch (e) {
+    if (e.code == 'floor_required') return [for (final f in (e.details['floors'] as List? ?? const [])) (f as Map).cast<String, dynamic>()];
+  }
+  return const [];
+}
+
+/// Floor picker for "make main device": the floor's current main device is shown, "All floors" replaces every one.
+Future<String?> _pickFloor(BuildContext context, List<Json> floors) => showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Main device for which floor?'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          for (final f in floors)
+            ListTile(
+              key: Key('make-hub-floor-${f['id']}'),
+              title: Text('${f['name']}'),
+              subtitle: Text(f['hubName'] == null ? 'No main device yet' : 'Replaces ${f['hubName']} on this floor only'),
+              onTap: () => Navigator.pop(c, f['id'] as String),
+            ),
+          ListTile(key: const Key('make-hub-floor-all'), title: const Text('All floors'), subtitle: const Text('One main device for the whole restaurant (replaces every floor\'s)'),
+              onTap: () => Navigator.pop(c, '*')),
+        ]),
+        actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel'))],
+      ),
+    );
 
 class _FloorRules extends ConsumerStatefulWidget {
   const _FloorRules();

@@ -248,6 +248,21 @@ void main() {
       expect(calls, ['10.0.0.2 preview', '10.0.0.3 preview', '10.0.0.9 preview', '10.0.0.3']);
     });
 
+    test('a main device the owner replaced is never offered or joined', () async {
+      final calls = <String>[];
+      final old = (host: '10.0.0.4', port: 8443, fingerprint: 'FP-old', info: <String, dynamic>{'retired': true, 'hubName': 'Old cashier'});
+      final j = await findAndJoinHub(email: 'ravi@demo.test', pin: '1234', deviceName: 'Phone', platform: 'android',
+          choose: (_) async => fail('nothing to choose'), scan: () async => [old, hubs.first],
+          clientFor: (fp) => MockClient((r) async {
+                calls.add(r.url.host);
+                return json({'deviceId': 'd1', 'deviceToken': 'tok-${r.url.host}', 'user': {'name': 'Ravi'}}, 201);
+              }));
+      expect(j!.deviceToken, 'tok-10.0.0.2');
+      expect(calls, ['10.0.0.2']);
+      await expectLater(findAndJoinHub(email: 'e', pin: '1', deviceName: 'p', platform: 'android', scan: () async => [old]),
+          throwsA(isA<HubApiException>().having((e) => e.code, 'code', 'not_main_device')));
+    });
+
     test('no usual floor: the person picks it; closing the list joins nothing', () async {
       final (j, _) = await join(choose: (l) async => l.firstWhere((h) => h.info['floorId'] == 'f1'));
       expect(j!.deviceToken, 'tok-10.0.0.2');

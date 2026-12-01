@@ -72,7 +72,7 @@ export class SyncService {
    * longest-serving floor main device. Only it serves the cloud relay.
    */
   async primaryHub(tx: Tx, branchId: string) {
-    const hubs = await tx.device.findMany({ where: { branchId, ...ACTIVE_HUB }, orderBy: { pairedAt: 'asc' } });
+    const hubs = await tx.device.findMany({ where: { branchId, ...ACTIVE_HUB }, orderBy: [{ pairedAt: 'asc' }, { id: 'asc' }] });
     return hubs.find((h) => !h.floorId) ?? hubs.find((h) => h.isPrimary) ?? hubs[0] ?? null;
   }
 
@@ -93,10 +93,11 @@ export class SyncService {
   async hubSlot(tx: Tx, tenantId: string, branchId: string, floorId: string | undefined, allFloors: boolean | undefined) {
     const multi = (await this.licenses.entitlement(tx, tenantId)).features.includes('multi_floor_hub');
     if (floorId && !multi) throw forbidden('feature_not_in_plan', 'One main device per floor is not in your plan');
-    const floors = await tx.floor.findMany({ where: { branchId, deleted: false }, orderBy: { sortOrder: 'asc' } });
+    const floors = await tx.floor.findMany({ where: { branchId, deleted: false }, orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] });
     const hubs = await tx.device.findMany({ where: { branchId, ...ACTIVE_HUB } });
     if (!floorId) {
-      if (multi && floors.length > 1 && !allFloors) {
+      // the first main device serves every floor; from the second one on, the owner picks its floor
+      if (multi && floors.length > 1 && !allFloors && hubs.length > 0) {
         throw new AppError(HttpStatus.CONFLICT, 'floor_required', 'Pick the floor this device is the main device for', {
           floors: floors.map((f) => ({ id: f.id, name: f.name, hubName: hubs.find((h) => h.floorId === f.id)?.name ?? null })),
           allFloorsHub: hubs.find((h) => !h.floorId)?.name ?? null,
@@ -199,6 +200,7 @@ export class SyncService {
       const branchRow = await tx.branch.findUniqueOrThrow({ where: { id: dev.branchId }, select: { hubKeyVersion: true, settings: true } });
       const branchKey = multi ? hubKeyFor(dev.branchId, branchRow.hubKeyVersion) : null;
       const hub = {
+        isHub: current, name: (await tx.device.findUnique({ where: { id: dev.deviceId }, select: { name: true } }))?.name ?? null,
         branchKey, staffAnyFloor: (branchRow.settings as { staffAnyFloor?: boolean } | null)?.staffAnyFloor !== false,
         deviceId: dev.deviceId, floorId: myFloor?.id ?? null, floorName: myFloor?.name ?? null, floorCode: myFloor?.code ?? null,
         isPrimary: primary?.id === dev.deviceId,
@@ -296,15 +298,16 @@ export class SyncService {
   async claimPromotion(code: string, name: string | undefined, platform: 'windows' | 'android' | 'ios') {
     const hash = sha256(code);
     const old = await this.db.platform((tx) => tx.device.findFirst({ where: { revokedAt: null, promotion: { path: ['codeHash'], equals: hash } } }));
-    const pr = old?.promotion as { expiresAt: string; name?: string } | null;
+    const pr = old?.promotion as { expiresAt: string; name?: string; floorId?: string | null } | null;
     if (!old || !pr || new Date(pr.expiresAt).getTime() < Date.now()) throw unauthorized('invalid_promotion_code', 'This request to become the main device has expired. Ask again from the console.');
     const token = randomToken(32);
     const { dev, branch } = await this.db.tenant(old.tenantId, async (tx) => {
-      // the terminal takes over the old main device's floor (or the whole branch)
-      const isPrimary = await this.demoteHubs(tx, old.branchId, old.floorId);
+      // the terminal takes the floor the owner picked (older requests: the old main device's floor, or the whole branch)
+      const floorId = pr && 'floorId' in pr ? (pr.floorId ?? null) : old.floorId;
+      const isPrimary = await this.demoteHubs(tx, old.branchId, floorId);
       await tx.device.update({ where: { id: old.id }, data: { promotion: Prisma.DbNull } });
       const dev = await tx.device.create({
-        data: { name: name ?? pr.name ?? 'Main device', platform, branchId: old.branchId, tenantId: old.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId: old.floorId, isPrimary },
+        data: { name: name ?? pr.name ?? 'Main device', platform, branchId: old.branchId, tenantId: old.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId, isPrimary },
       });
       return { dev, branch: await tx.branch.findUniqueOrThrow({ where: { id: old.branchId } }) };
     });
