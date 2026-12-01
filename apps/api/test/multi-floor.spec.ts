@@ -59,11 +59,18 @@ describe('multi-floor main devices', () => {
     expect((await pull(g.deviceToken)).hub.staffAnyFloor).toBe(false);
     expect((await t.http().get(api('/devices/floor-rules')).set(auth(R.ownerToken)).expect(200)).body).toEqual([expect.objectContaining({ staffAnyFloor: false })]);
 
+    // the key is never stored or sent with branch rows
+    expect(JSON.stringify(pg.branches)).not.toContain(pg.hub.branchKey);
+    expect(pg.branches[0]).not.toHaveProperty('hubKey');
+
     // one relay per branch: the first floor's main device may not take it
     await t.http().post(api('/relay/hub/poll')).set('X-Device-Token', f1.deviceToken).expect(401);
 
     // replacing the first floor's main device leaves the ground floor's alone
     const f1b = (await register({ floorId: first.id, replace: true }).expect(201)).body;
+    // the replaced main device gets no key, and the key changed for the others
+    expect((await pull(f1.deviceToken)).hub).toMatchObject({ branchKey: null, peers: [] });
+    expect((await pull(g.deviceToken)).hub.branchKey).not.toBe(pg.hub.branchKey);
     expect((await pull(f1b.deviceToken)).hub).toMatchObject({ floorId: first.id, isPrimary: false });
     expect((await pull(g.deviceToken)).hub.isPrimary).toBe(true);
     await t.http().post(api('/relay/hub/poll')).set('X-Device-Token', f1.deviceToken).expect(401);

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { createHmac } from 'node:crypto';
 import { randomToken, sha256 } from '../common/crypto';
 import { AppError, forbidden, notFound, unauthorized } from '../common/errors';
 import { HttpStatus } from '@nestjs/common';
@@ -35,6 +36,19 @@ export interface LanDevice {
 }
 
 type Tx = Prisma.TransactionClient;
+
+/**
+ * The key a branch's main devices share (device / session passes, LAN sync). Never stored: derived from the API's
+ * secret, the branch and its key version, so it is only ever sent in a current main device's pull.
+ */
+export function hubKeyFor(branchId: string, version: number) {
+  return createHmac('sha256', loadEnv().JWT_REFRESH_SECRET).update(`bhojmitra-hub-key|${branchId}|${version}`).digest('base64url');
+}
+
+/** A main device was replaced or removed: the branch key changes, so it cannot make passes any more. */
+export async function rotateHubKey(tx: Tx, branchId: string) {
+  await tx.branch.update({ where: { id: branchId }, data: { hubKeyVersion: { increment: 1 } } });
+}
 const ACTIVE_HUB = { isHub: true, revokedAt: null } as const;
 
 /** Floor code for a floor's own bill / KOT series: G for a ground floor, else F1, F2 … (unique in the branch). */
@@ -67,7 +81,8 @@ export class SyncService {
    * main device of the branch). Returns whether the new one is the branch's primary.
    */
   async demoteHubs(tx: Tx, branchId: string, floorId: string | null): Promise<boolean> {
-    await tx.device.updateMany({ where: { branchId, ...ACTIVE_HUB, ...(floorId ? { floorId } : {}) }, data: { isHub: false, isPrimary: false, promotion: Prisma.DbNull } });
+    const gone = await tx.device.updateMany({ where: { branchId, ...ACTIVE_HUB, ...(floorId ? { floorId } : {}) }, data: { isHub: false, isPrimary: false, promotion: Prisma.DbNull } });
+    if (gone.count) await rotateHubKey(tx, branchId);
     return !floorId || !(await this.primaryHub(tx, branchId));
   }
 
@@ -154,7 +169,7 @@ export class SyncService {
   /** Config changes since the cursor (a global sequence bumped on every insert/update of cloud-owned config). */
   async pull(dev: DeviceCtx, since: bigint) {
     return this.db.tenant(dev.tenantId, async (tx) => {
-      const me = await tx.device.findUnique({ where: { id: dev.deviceId }, select: { promotion: true, floorId: true } });
+      const me = await tx.device.findUnique({ where: { id: dev.deviceId }, select: { promotion: true, floorId: true, isHub: true } });
       const pr = me?.promotion as { requestId: string; lanDeviceId: string; expiresAt: string } | null;
       const promotion = pr && new Date(pr.expiresAt).getTime() > Date.now() ? { requestId: pr.requestId, lanDeviceId: pr.lanDeviceId, expiresAt: pr.expiresAt } : null;
       const gt = { gt: since };
@@ -177,20 +192,18 @@ export class SyncService {
         tx.floor.findMany({ where: { branchId: dev.branchId }, select: { id: true, name: true, code: true } }),
       ]);
       const myFloor = allFloors.find((f) => f.id === me?.floorId);
-      // with several main devices: the branch key they share, and whether staff may move between floors
-      const multi = hubs.length > 1 || !!me?.floorId;
-      const branchRow = multi ? await tx.branch.findUniqueOrThrow({ where: { id: dev.branchId }, select: { hubKey: true, settings: true } }) : null;
-      let branchKey = branchRow?.hubKey ?? null;
-      if (branchRow && !branchKey) {
-        branchKey = randomToken(32);
-        await tx.branch.update({ where: { id: dev.branchId }, data: { hubKey: branchKey } });
-      }
+      // with several main devices: the branch key they share (only to a current main device), and whether staff may
+      // move between floors
+      const current = !!me?.isHub;
+      const multi = current && (hubs.length > 1 || !!me?.floorId);
+      const branchRow = await tx.branch.findUniqueOrThrow({ where: { id: dev.branchId }, select: { hubKeyVersion: true, settings: true } });
+      const branchKey = multi ? hubKeyFor(dev.branchId, branchRow.hubKeyVersion) : null;
       const hub = {
-        branchKey, staffAnyFloor: (branchRow?.settings as { staffAnyFloor?: boolean } | null)?.staffAnyFloor !== false,
+        branchKey, staffAnyFloor: (branchRow.settings as { staffAnyFloor?: boolean } | null)?.staffAnyFloor !== false,
         deviceId: dev.deviceId, floorId: myFloor?.id ?? null, floorName: myFloor?.name ?? null, floorCode: myFloor?.code ?? null,
         isPrimary: primary?.id === dev.deviceId,
         // every other main device of the branch (also one for all floors): phones may move to it, main devices sync with it
-        peers: hubs.filter((h) => h.id !== dev.deviceId).map((h) => ({
+        peers: hubs.filter((h) => current && h.id !== dev.deviceId).map((h) => ({
           hubId: h.id, floorId: h.floorId, floorName: allFloors.find((f) => f.id === h.floorId)?.name ?? null, name: h.name, fingerprint: h.certFingerprint, addresses: h.lastKnownIps,
         })),
         floorHubs: hubs.filter((h) => h.floorId && h.id !== dev.deviceId).map((h) => ({ floorId: h.floorId, name: h.name })),

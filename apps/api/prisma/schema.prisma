@@ -238,7 +238,7 @@ model Branch {
   address     String?
   gstin       String?
   settings    Json             @default("{}") // e.g. { staffAnyFloor: false }
-  hubKey      String?          @map("hub_key") // shared by the branch's main devices (roaming passes, LAN sync)
+  hubKeyVersion Int            @default(1) @map("hub_key_version") // moves when a main device is replaced / removed (not secret)
   seq         BigInt           @default(0) // config cursor (set by trigger)
   createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
   tenant      RestaurantTenant @relation(fields: [tenantId], references: [id])

@@ -12,7 +12,7 @@ import { apiBody, zbody, ZodPipe } from '../common/validation';
 import { hashPassword } from '../auth/auth.service';
 import { DbService, Tx } from '../db/db.service';
 import { LicenseService } from '../licensing/license.service';
-import { SyncService } from '../sync/sync.service';
+import { rotateHubKey, SyncService } from '../sync/sync.service';
 import { BrandingBody, DEFAULT_BRANDING, decodeImage, effectiveBranding, ImageBody } from './branding';
 
 const FloorRulesBody = z.object({ branchId: z.string().uuid(), staffAnyFloor: z.boolean() });
@@ -456,6 +456,8 @@ export class ConsoleController {
       const d = await tx.device.findUnique({ where: { id } });
       if (!d) throw notFound('Device');
       if (d.revokedAt) throw conflict('already_revoked', 'Device is already revoked');
+      // a removed main device can no longer make passes for the other floors
+      if (d.isHub) await rotateHubKey(tx, d.branchId);
       return tx.device.update({ where: { id }, data: { revokedAt: new Date(), isHub: false } });
     });
     Object.assign(audit, { branchId: d.branchId, objectType: 'device', objectId: id, after: { revokedAt: d.revokedAt }, reason: b.reason });
