@@ -13,7 +13,7 @@ import 'util.dart';
 /// the requests carry a key derived from the branch key. On separate networks the peers just stay unreachable and the
 /// floors join up through the cloud instead.
 class PeerSync {
-  PeerSync(this.hub, {this.every = const Duration(seconds: 10), this.port = 8443, http.Client Function(String fingerprint)? clientFor})
+  PeerSync(this.hub, {this.every = const Duration(seconds: 5), this.port = 8443, http.Client Function(String fingerprint)? clientFor})
       : _clientFor = clientFor ?? ((fp) => IOClient(HubTls.pinnedClient(fp)..connectionTimeout = const Duration(seconds: 4)));
 
   final HubService hub;

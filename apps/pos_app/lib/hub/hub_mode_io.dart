@@ -59,7 +59,9 @@ class HubHost {
       }
     }
     _server = HubServer(_hub!, hubName: Platform.localHostname, refreshStaff: _worker!.pullOnce, addStaff: cloud.addStaff, consoleSession: cloud.consoleSession,
-        certFingerprint: fingerprint, cloudUrl: c.cloudUrl, addresses: addresses);
+        certFingerprint: fingerprint, cloudUrl: c.cloudUrl, addresses: addresses,
+        // a waiter's change on another floor's table is passed to that floor's main device; read it back at once
+        afterPeerWrite: () async => _peers?.syncOnce());
     await _server!.start(port: port, tls: tls.context());
     await useWifi(false); // a terminal that becomes the main device: back to the normal network for the cloud
     await keepHubRunning(true);

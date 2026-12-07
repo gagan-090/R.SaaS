@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as io;
 import 'package:shelf_router/shelf_router.dart';
@@ -10,12 +12,21 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'hub_service.dart';
 import 'relay.dart';
+import 'tls.dart';
 import 'util.dart';
 
 /// HTTP + WebSocket API of the branch hub (Build Spec §09), served at /hub/v1.
 /// Devices send `X-Device-Token`; staff actions also send `Authorization: Bearer <session token>`.
 class HubServer {
-  HubServer(this.hub, {required this.hubName, this.certFingerprint, this.refreshStaff, this.addStaff, this.consoleSession, this.cloudUrl, this.addresses});
+  HubServer(this.hub, {required this.hubName, this.certFingerprint, this.refreshStaff, this.addStaff, this.consoleSession, this.cloudUrl, this.addresses,
+      this.afterPeerWrite, http.Client Function(String fingerprint)? peerClientFor, this.peerPort = 8443})
+      : _peerClientFor = peerClientFor ?? ((fp) => IOClient(HubTls.pinnedClient(fp)..connectionTimeout = const Duration(seconds: 4)));
+
+  /// One main device per floor on a shared Wi-Fi: after passing a change on to another floor's main device, read it
+  /// back from there at once (PeerSync), so this device's waiters see it.
+  final Future<void> Function()? afterPeerWrite;
+  final http.Client Function(String fingerprint) _peerClientFor;
+  final int peerPort;
 
   final HubService hub;
   final Future<void> Function()? refreshStaff;
@@ -53,6 +64,8 @@ class HubServer {
   }
 
   Future<Actor> _actor(Request r) {
+    // passed on by another main device of the branch for its waiter (see [_floorRouting])
+    if (r.headers['x-peer-actor'] != null) return hub.peerActor(r.headers['x-peer-key'], r.headers['x-peer-actor']);
     final auth = r.headers['authorization'];
     return hub.authenticate(r.headers['x-device-token'], auth != null && auth.startsWith('Bearer ') ? auth.substring(7) : null);
   }
@@ -348,8 +361,69 @@ class HubServer {
 
   Handler get handler {
     final root = Router()..mount('/hub/v1/', router.call);
-    return const Pipeline().addMiddleware(_errors).addHandler(root.call);
+    return const Pipeline().addMiddleware(_errors).addMiddleware(_floorRouting).addHandler(root.call);
   }
+
+  /// A waiter works on any floor from any main device: a request about another floor's table, order, bill or kitchen
+  /// ticket is passed on to that floor's main device (its single writer) over the restaurant network, as that waiter,
+  /// and its answer returned. Separate networks: that main device cannot be reached and the waiter is told so.
+  Middleware get _floorRouting => (inner) => (Request r) async {
+        final path = r.url.path;
+        if (!path.startsWith('hub/v1/') || r.headers['x-peer-actor'] != null) return inner(r);
+        final seg = path.substring('hub/v1/'.length).split('/');
+        if (!const {'orders', 'bills', 'kds', 'kot'}.contains(seg.first)) return inner(r);
+        final text = await r.readAsString();
+        final req = r.change(body: text);
+        Map<String, Object?> body = const {};
+        try {
+          final v = text.isEmpty ? null : jsonDecode(text);
+          if (v is Map<String, Object?>) body = v;
+        } catch (_) {}
+        final owner = await hub.ownerOfRequest(r.method, seg, body);
+        if (owner == null) return inner(req);
+        final key = (await hub.hubInfo())['branchKey'] as String?;
+        final a = await _actor(req); // this waiter, checked here first
+        final p = owner.peer;
+        final fp = p['fingerprint'] as String?;
+        final addrs = [for (final x in (p['addresses'] as List?) ?? const []) '$x'];
+        if (key != null && fp != null) {
+          final c = _peerClientFor(fp);
+          try {
+            for (final addr in addrs) {
+              try {
+                final out = http.Request(r.method, Uri.parse('https://$addr:$peerPort/$path${r.url.hasQuery ? '?${r.url.query}' : ''}'))
+                  ..headers.addAll({
+                    'content-type': 'application/json',
+                    'x-peer-key': HubService.peerKey(key),
+                    'x-peer-actor': jsonEncode({'userId': a.userId, 'deviceId': a.deviceId}),
+                    if (r.headers['idempotency-key'] != null) 'idempotency-key': r.headers['idempotency-key']!,
+                  })
+                  ..body = text;
+                final res = await http.Response.fromStream(await c.send(out).timeout(const Duration(seconds: 15)));
+                if (r.method != 'GET' && res.statusCode < 400) {
+                  try {
+                    await afterPeerWrite?.call().timeout(const Duration(seconds: 8));
+                  } catch (_) {
+                    // shows here with the next sync
+                  }
+                }
+                return Response(res.statusCode, body: res.bodyBytes, headers: {
+                  for (final e in res.headers.entries)
+                    if (e.key == 'content-type' || e.key.startsWith('x-print-')) e.key: e.value,
+                });
+              } catch (_) {
+                // that address does not answer: try the next one
+              }
+            }
+          } finally {
+            c.close();
+          }
+        }
+        final f = owner.floorId == null ? null : await hub.db.selectOne('SELECT name FROM floors WHERE id = ?', [owner.floorId]);
+        throw HubError(409, 'other_floor_unreachable',
+            '${f?['name'] ?? 'That floor'} has its own main device ("${p['name'] ?? 'main device'}"), and it cannot be reached on this Wi-Fi. '
+            'Check it is on with BhojMitra open, or take the order on a device on that floor.');
+      };
 
   /// Starts on [port] (0 = any). Pass a [SecurityContext] to serve HTTPS with the pinned self-signed cert.
   Future<HttpServer> start({InternetAddress? address, int port = 8443, SecurityContext? tls}) async {

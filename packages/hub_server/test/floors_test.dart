@@ -206,4 +206,99 @@ void main() {
       expect(res.statusCode, 401);
     });
   });
+
+  group('one Wi-Fi, a main device per floor: a waiter works on every floor from the main device he joined', () {
+    late Harness g, f;
+    const a = '01900000-0000-7000-8000-00000000ab01', b = '01900000-0000-7000-8000-00000000ab02';
+    Future<void> setup(Harness h, String me, String floor, String code, String other, String otherFloor) => h.hub.applyConfig({
+          'hub': {'deviceId': me, 'isHub': true, 'floorId': floor, 'floorCode': code, 'floorName': floor, 'isPrimary': floor == 'f1', 'branchKey': 'k-shared',
+            'staffAnyFloor': true, 'floorHubs': [{'floorId': otherFloor}],
+            'peers': [{'hubId': other, 'floorId': otherFloor, 'floorName': otherFloor, 'name': 'POS $otherFloor', 'fingerprint': 'FP-$other', 'addresses': ['10.0.0.9']}]},
+          'floors': [{'id': 'f1', 'name': 'Ground', 'sortOrder': 0, 'deleted': false}, {'id': 'f2', 'name': 'First floor', 'sortOrder': 1, 'deleted': false}],
+          'tables': [{'id': Harness.t3, 'floorId': 'f2', 'name': '3', 'seats': 4, 'layoutX': 0, 'layoutY': 0, 'deleted': false}],
+        });
+    setUp(() async {
+      g = await Harness.start();
+      f = await Harness.start();
+      await setup(g, a, 'f1', 'G', b, 'f2');
+      await setup(f, b, 'f2', 'F1', a, 'f1');
+    });
+    tearDown(() async {
+      await g.close();
+      await f.close();
+    });
+
+    /// The ground floor's main device as the waiter's phone sees it, reaching the 1st floor's one over "the Wi-Fi".
+    HubServer ground({bool reachable = true}) {
+      late final HubServer s;
+      final sync = PeerSync(g.hub, clientFor: (fp) => MockClient((r) async {
+            final res = await f.server.handler(Request(r.method, Uri.parse('http://hub${r.url.path}?${r.url.query}'), headers: r.headers));
+            return http.Response(await res.readAsString(), res.statusCode);
+          }));
+      s = HubServer(g.hub, hubName: 'G', afterPeerWrite: () => sync.syncOnce(), peerClientFor: (fp) {
+        expect(fp, 'FP-$b'); // only the certificate the cloud listed
+        return MockClient((r) async {
+          if (!reachable) throw http.ClientException('No route to host');
+          final res = await f.server.handler(Request(r.method, Uri.parse('http://hub${r.url.path}${r.url.hasQuery ? '?${r.url.query}' : ''}'),
+              headers: r.headers, body: r.body));
+          return http.Response.bytes(await res.read().expand((x) => x).toList(), res.statusCode, headers: res.headers);
+        });
+      });
+      return s;
+    }
+
+    Future<(int, Map<String, Object?>)> call(HubServer s, String session, String method, String path, [Object? body]) async {
+      final res = await s.handler(Request(method, Uri.parse('http://hub/hub/v1$path'),
+          headers: {'x-device-token': g.deviceToken, 'authorization': 'Bearer $session', 'content-type': 'application/json', 'idempotency-key': 'k-$path'},
+          body: body == null ? null : jsonEncode(body)));
+      final t = await res.readAsString();
+      return (res.statusCode, t.isEmpty ? <String, Object?>{} : (jsonDecode(t) as Map).cast<String, Object?>());
+    }
+
+    test('order, KOT, bill and payment on the 1st floor through the ground floor\'s main device', () async {
+      final s = ground();
+      final session = await g.login(Harness.waiter);
+      final (st, o) = await call(s, session, 'POST', '/orders', {'type': 'dine_in', 'tableId': Harness.t3});
+      expect(st, 201, reason: '$o');
+      expect(o['floor_id'], 'f2');
+      // written by the 1st floor's main device, its single writer, as this waiter
+      expect((await f.hub.db.selectOne('SELECT opened_by FROM orders WHERE id = ?', [o['id']]))!['opened_by'], Harness.waiter);
+      // and already here, so this phone's table map shows it
+      expect(await g.hub.db.selectOne('SELECT 1 FROM orders WHERE id = ?', [o['id']]), isNotNull);
+      expect((await call(s, session, 'POST', '/orders/${o['id']}/lines', {'lines': [{'menuItemId': Harness.naan, 'qty': 2}]})).$1, 201);
+      final kot = await call(s, session, 'POST', '/orders/${o['id']}/kot');
+      expect(kot.$2['kotLabel'], 'F1-1');
+      expect((await call(s, session, 'GET', '/orders/${o['id']}')).$2['lines'], hasLength(1));
+      final cashier = await g.login(Harness.cashier);
+      final bill = await call(s, cashier, 'POST', '/orders/${o['id']}/bill');
+      expect(bill.$1, 201, reason: '${bill.$2}');
+      expect(bill.$2['invoice_no'], contains('-F1/'));
+      final pay = await call(s, cashier, 'POST', '/bills/${bill.$2['id']}/payments', {'mode': 'cash', 'tenderedPaise': 1000000});
+      expect(pay.$1, anyOf(200, 201), reason: '${pay.$2}');
+      expect((await f.hub.db.selectOne('SELECT status FROM bills WHERE id = ?', [bill.$2['id']]))!['status'], 'paid');
+      // its own floor still works locally
+      expect((await call(s, session, 'POST', '/orders', {'type': 'dine_in', 'tableId': Harness.t1})).$1, 201);
+    });
+
+    test('permissions are checked as that person: a waiter cannot take payment on another floor either', () async {
+      final s = ground();
+      final session = await g.login(Harness.waiter);
+      final (_, o) = await call(s, session, 'POST', '/orders', {'type': 'dine_in', 'tableId': Harness.t3});
+      expect((await call(s, session, 'POST', '/orders/${o['id']}/bill')).$1, 403);
+    });
+
+    test('separate networks: the other floor\'s main device cannot be reached, and the waiter is told why', () async {
+      final r = await call(ground(reachable: false), await g.login(Harness.waiter), 'POST', '/orders', {'type': 'dine_in', 'tableId': Harness.t3});
+      expect(r.$1, 409);
+      expect(r.$2['code'], 'other_floor_unreachable');
+      expect('${r.$2['message']}', contains('First floor'));
+    });
+
+    test('a passed-on request needs the branch key', () async {
+      final res = await f.server.handler(Request('POST', Uri.parse('http://hub/hub/v1/orders'),
+          headers: {'x-peer-actor': jsonEncode({'userId': Harness.owner}), 'x-peer-key': 'guess', 'content-type': 'application/json'},
+          body: jsonEncode({'type': 'dine_in', 'tableId': Harness.t3})));
+      expect(res.statusCode, 401);
+    });
+  });
 }

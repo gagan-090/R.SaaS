@@ -425,6 +425,48 @@ class HubService {
 
   static String peerKey(String branchKey) => sha256Hex('peer|$branchKey');
 
+  /// A request another main device of the branch passed on for one of its waiters (that waiter's phone joined it, the
+  /// table is this floor's): the person it names, with their own roles here. Only main devices hold the peer key.
+  Future<Actor> peerActor(String? key, String? actorJson) async {
+    await checkPeerKey(key);
+    final j = (jsonDecode(actorJson ?? '{}') as Map).cast<String, Object?>();
+    final deviceId = '${j['deviceId'] ?? 'peer'}';
+    if (j['userId'] == null) return Actor(deviceId: deviceId);
+    final u = await db.selectOne('SELECT * FROM users WHERE id = ?', [j['userId']]);
+    if (u == null || u['status'] != 'active') throw unauthorized('inactive_user', 'User is not active');
+    final roles = (jsonDecode(u['roles_json']! as String) as List).cast<Map<String, Object?>>();
+    return Actor(deviceId: deviceId, userId: u['id']! as String, permissions: permissionsFor(roles));
+  }
+
+  /// The floor a table / order / bill / kitchen-ticket request is about, when another main device writes for it:
+  /// that main device (its addresses and certificate, as the cloud listed them) and the floor; else null.
+  Future<({Map<String, Object?> peer, String? floorId})?> ownerOfRequest(String method, List<String> seg, Map<String, Object?> body) async {
+    Future<String?> floorOfOrderId(Object? id) async {
+      final o = await db.selectOne('SELECT * FROM orders WHERE id = ?', [id]);
+      return o == null ? null : _floorOfOrder(o);
+    }
+
+    Future<String?> floorOfTicket(String id) async => floorOfOrderId((await db.selectOne('SELECT order_id FROM kitchen_tickets WHERE id = ?', [id]))?['order_id']);
+    final String? floor;
+    if (seg.length == 1 && seg[0] == 'orders' && method == 'POST') {
+      floor = body['tableId'] == null ? null : (await db.selectOne('SELECT floor_id FROM tables WHERE id = ?', [body['tableId']]))?['floor_id'] as String?;
+    } else if (seg.length >= 2 && seg[0] == 'orders') {
+      floor = await floorOfOrderId(seg[1]);
+    } else if (seg.length >= 3 && seg[0] == 'bills') {
+      floor = await floorOfOrderId((await db.selectOne('SELECT order_id FROM bills WHERE id = ?', [seg[1]]))?['order_id']);
+    } else if (seg.length >= 4 && seg[0] == 'kds' && seg[1] == 'tickets') {
+      floor = await floorOfTicket(seg[2]);
+    } else if (seg.length >= 3 && seg[0] == 'kot') {
+      floor = await floorOfTicket(seg[1]);
+    } else {
+      return null;
+    }
+    if (floor == null || await ownsFloor(floor)) return null;
+    final peers = ((await hubInfo())['peers'] as List?)?.whereType<Map<String, Object?>>().toList() ?? const [];
+    final owner = peers.where((p) => p['floorId'] == floor).firstOrNull ?? peers.where((p) => p['floorId'] == null).firstOrNull;
+    return owner == null ? null : (peer: owner, floorId: floor);
+  }
+
   /// This main device's own events after [after] (outbox order) for another floor's main device.
   Future<Map<String, Object?>> peerEvents(int after, {int limit = 500}) async {
     final rows = await db.query('SELECT * FROM sync_outbox WHERE seq > ? ORDER BY seq LIMIT ?', [after, limit]);
