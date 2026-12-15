@@ -118,7 +118,10 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
         });
         return;
       }
-      await ref.read(setupProvider.notifier).save(DeviceSetup(hubBaseUrl: joined.baseUrl, deviceToken: joined.deviceToken, fingerprint: joined.fingerprint, devicePass: joined.devicePass));
+      // the same email + PIN signs the person in: no "Who is working?" step after joining
+      ref.read(joinPinProvider.notifier).state = joined.userId == null ? null : secret;
+      await ref.read(setupProvider.notifier).save(DeviceSetup(hubBaseUrl: joined.baseUrl, deviceToken: joined.deviceToken, fingerprint: joined.fingerprint,
+          devicePass: joined.devicePass, userId: joined.userId));
     } catch (e) {
       if (mounted) setState(() => _error = errText(e));
     } finally {
@@ -713,10 +716,32 @@ class _StaffLoginScreenState extends ConsumerState<StaffLoginScreen> with Single
   late final AnimationController _shake;
   Future<List<Json>>? _staff;
 
+  /// Signing in straight after the join (the PIN pad is not shown meanwhile).
+  bool _signingIn = false;
+
   @override
   void initState() {
     super.initState();
     _shake = AnimationController(vsync: this, duration: const Duration(milliseconds: 380));
+    // the person who joined this device: signed in with the PIN they just typed, else offered their PIN pad first
+    final me = ref.read(setupProvider).valueOrNull?.userId;
+    final pin = ref.read(joinPinProvider);
+    if (pin != null) Future.microtask(() => ref.read(joinPinProvider.notifier).state = null);
+    if (me == null) return;
+    _signingIn = pin != null;
+    _staff = ref.read(hubApiProvider)!.staff();
+    _staff!.then((list) {
+      final u = list.where((x) => x['id'] == me && x['hasPin'] != false).firstOrNull;
+      if (!mounted || _user != null) return;
+      if (u == null) return setState(() => _signingIn = false);
+      setState(() {
+        _user = u;
+        _pin = pin ?? '';
+      });
+      if (pin != null) _submit();
+    }, onError: (Object _) {
+      if (mounted) setState(() => _signingIn = false);
+    });
   }
 
   @override
@@ -751,7 +776,12 @@ class _StaffLoginScreenState extends ConsumerState<StaffLoginScreen> with Single
         });
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _signingIn = false;
+        });
+      }
     }
   }
 
@@ -821,7 +851,7 @@ class _StaffLoginScreenState extends ConsumerState<StaffLoginScreen> with Single
             future: _staff,
             builder: (c, s) {
               if (s.hasError) return ErrorState(message: errText(s.error!), onRetry: () => setState(() => _staff = api.staff()));
-              if (!s.hasData) return const LoadingState(label: 'Loading staff…');
+              if (!s.hasData || _signingIn) return LoadingState(label: _signingIn ? 'Signing you in…' : 'Loading staff…');
               return Center(
                 child: SingleChildScrollView(
                   padding: EdgeInsets.all(narrow ? HPSpace.lg : HPSpace.x2),

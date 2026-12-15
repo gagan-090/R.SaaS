@@ -533,10 +533,10 @@ Future<String> claimPairing(PairingPayload p, {required String deviceName, requi
 
 /// A device that joined the main device: where the hub is, the pinned certificate and this device's token.
 class JoinedHub {
-  const JoinedHub({required this.baseUrl, required this.deviceToken, required this.fingerprint, this.restaurant, this.userName, this.devicePass});
+  const JoinedHub({required this.baseUrl, required this.deviceToken, required this.fingerprint, this.restaurant, this.userName, this.devicePass, this.userId});
   final String baseUrl, deviceToken, fingerprint;
   final String? devicePass;
-  final String? restaurant, userName;
+  final String? restaurant, userName, userId;
 }
 
 /// Finds the restaurant's main device on this Wi-Fi and joins it with the person's email + POS PIN (no pairing code,
@@ -589,7 +589,8 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
       if (res.statusCode == 201) {
         // an older main device has no preview and joined at once
         return JoinedHub(baseUrl: 'https://${h.host}:${h.port}/hub/v1', deviceToken: body['deviceToken'] as String, fingerprint: h.fingerprint,
-            restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?, devicePass: body['devicePass'] as String?);
+            restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?, devicePass: body['devicePass'] as String?,
+            userId: (body['user'] as Map?)?['id'] as String?);
       }
       if (res.statusCode == 200) {
         mine.add(h);
@@ -613,7 +614,8 @@ Future<JoinedHub?> findAndJoinHub({required String email, required String pin, r
     final body = res.body.isEmpty ? const {} : jsonDecode(res.body) as Map;
     if (res.statusCode == 201) {
       return JoinedHub(baseUrl: base, deviceToken: body['deviceToken'] as String, fingerprint: h.fingerprint,
-          restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?, devicePass: body['devicePass'] as String?);
+          restaurant: h.info['restaurant'] as String?, userName: (body['user'] as Map?)?['name'] as String?, devicePass: body['devicePass'] as String?,
+            userId: (body['user'] as Map?)?['id'] as String?);
     }
     last = HubApiException(res.statusCode, '${body['code']}', '${body['message'] ?? 'Could not join the main device'}');
     // another restaurant's main device on a shared Wi-Fi does not know this person: try the next one

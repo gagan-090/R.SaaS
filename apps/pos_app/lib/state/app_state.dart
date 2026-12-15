@@ -16,7 +16,7 @@ import '../hub/hub_mode.dart';
 /// How this device reaches its hub. Device tokens are kept in the OS secure store (DPAPI / Android Keystore).
 class DeviceSetup {
   const DeviceSetup({required this.hubBaseUrl, required this.deviceToken, this.fingerprint, this.hubConfig, this.altUrls = const [], this.relayUrl,
-      this.devicePass, this.peers = const []});
+      this.devicePass, this.peers = const [], this.userId});
   final String hubBaseUrl;
   final String deviceToken;
   final String? fingerprint;
@@ -32,6 +32,9 @@ class DeviceSetup {
   final String? devicePass;
   final List<String> peers;
 
+  /// The person who joined this device with their email + PIN: signed in straight away, and offered first after a sign-out.
+  final String? userId;
+
   /// Present when this device IS the hub (Hub mode).
   final HubHostConfig? hubConfig;
   bool get isHub => hubConfig != null;
@@ -42,6 +45,7 @@ class DeviceSetup {
         'relayUrl': ?relayUrl,
         'devicePass': ?devicePass,
         if (peers.isNotEmpty) 'peers': peers,
+        'userId': ?userId,
         if (hubConfig != null)
           'hub': {
             'cloudUrl': hubConfig!.cloudUrl, 'cloudDeviceToken': hubConfig!.cloudDeviceToken, 'branchId': hubConfig!.branchId,
@@ -59,6 +63,7 @@ class DeviceSetup {
       relayUrl: j['relayUrl'] as String?,
       devicePass: j['devicePass'] as String?,
       peers: [for (final p in (j['peers'] as List? ?? const [])) '$p'],
+      userId: j['userId'] as String?,
       hubConfig: h == null
           ? null
           : HubHostConfig(cloudUrl: h['cloudUrl'] as String, cloudDeviceToken: h['cloudDeviceToken'] as String, branchId: h['branchId'] as String,
@@ -144,6 +149,9 @@ final hubApiFactoryProvider = Provider<HubApi Function(DeviceSetup)>(
 /// The session the next main device gave this device when it moved floors (taken by the next [HttpHubApi]).
 final carriedSessionProvider = StateProvider<String?>((ref) => null);
 
+/// The PIN typed on the setup screen, kept in memory only until the sign-in that follows the join uses it.
+final joinPinProvider = StateProvider<String?>((ref) => null);
+
 /// The pass request to another floor's main device (tests replace it).
 final roamHttpProvider = Provider<http.Client Function(String fingerprint)>((ref) => pinnedHttpClient);
 
@@ -165,7 +173,7 @@ class SetupNotifier extends AsyncNotifier<DeviceSetup?> {
     final s = state.valueOrNull;
     if (s == null || s.isHub) return;
     await save(DeviceSetup(hubBaseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, fingerprint: s.fingerprint, altUrls: altUrls, relayUrl: relayUrl,
-        devicePass: s.devicePass, peers: s.peers));
+        devicePass: s.devicePass, peers: s.peers, userId: s.userId));
   }
 
   /// Remembers the other floors' main devices and this device's pass to them (no reconnect).
@@ -173,7 +181,7 @@ class SetupNotifier extends AsyncNotifier<DeviceSetup?> {
     final s = state.valueOrNull;
     if (s == null || s.isHub) return;
     await save(DeviceSetup(hubBaseUrl: s.hubBaseUrl, deviceToken: s.deviceToken, fingerprint: s.fingerprint, altUrls: s.altUrls, relayUrl: s.relayUrl,
-        devicePass: devicePass ?? s.devicePass, peers: peers));
+        devicePass: devicePass ?? s.devicePass, peers: peers, userId: s.userId));
   }
 
   /// The waiter walked to another floor: this device moves to that floor's main device with its pass, and whoever is
@@ -190,7 +198,7 @@ class SetupNotifier extends AsyncNotifier<DeviceSetup?> {
       ref.read(carriedSessionProvider.notifier).state = j['sessionToken'] as String?;
       if (j['sessionToken'] == null) ref.read(sessionProvider.notifier).state = null; // sign in again on this floor
       await save(DeviceSetup(hubBaseUrl: base, deviceToken: j['deviceToken'] as String, fingerprint: hub.fingerprint,
-          devicePass: j['devicePass'] as String? ?? s.devicePass, peers: [for (final p in {...s.peers, if (s.fingerprint != null) s.fingerprint!}) if (p != hub.fingerprint) p]));
+          devicePass: j['devicePass'] as String? ?? s.devicePass, peers: [for (final p in {...s.peers, if (s.fingerprint != null) s.fingerprint!}) if (p != hub.fingerprint) p], userId: s.userId));
       return true;
     } catch (_) {
       return false;

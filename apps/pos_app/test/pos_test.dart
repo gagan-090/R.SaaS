@@ -122,15 +122,17 @@ void main() {
   testWidgets('S1: one sign-in, no "Join a hub" choice; email + PIN finds the main device on the Wi-Fi and joins it', (t) async {
     final calls = <String>[];
     final store = MemoryDeviceStore();
+    final hub = FakeHubApi();
     t.view.physicalSize = tablet;
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     await t.pumpWidget(ProviderScope(overrides: [
       deviceStoreProvider.overrideWithValue(store),
-      hubApiFactoryProvider.overrideWithValue((_) => FakeHubApi()),
+      hubApiFactoryProvider.overrideWithValue((_) => hub),
       joinHubFnProvider.overrideWithValue(({required email, required pin, required deviceName, required platform, host, choose}) async {
         calls.add('$email|$pin|$deviceName|${host ?? '-'}');
-        return const JoinedHub(baseUrl: 'https://10.0.0.5:8443/hub/v1', deviceToken: 'issued-device-token', fingerprint: 'AA:BB', restaurant: 'Demo Dhaba', userName: 'Ravi');
+        return const JoinedHub(baseUrl: 'https://10.0.0.5:8443/hub/v1', deviceToken: 'issued-device-token', fingerprint: 'AA:BB', restaurant: 'Demo Dhaba', userName: 'Ravi',
+            userId: 'u-cash');
       }),
     ], child: const PosApp()));
     await t.pumpAndSettle();
@@ -145,7 +147,36 @@ void main() {
     expect(store.value?.deviceToken, 'issued-device-token');
     expect(store.value?.hubBaseUrl, 'https://10.0.0.5:8443/hub/v1');
     expect(store.value?.fingerprint, 'AA:BB');
-    expect(find.text('Who is working?'), findsOneWidget); // S3 next
+    expect(store.value?.userId, 'u-cash');
+    // the same email + PIN signs Ravi in: no "Who is working?" and no second PIN
+    expect(find.text('Who is working?'), findsNothing);
+    expect(find.byKey(const Key('pin-dots')), findsNothing);
+    expect(hub.sessionToken, 'sess-u-cash');
+
+    // after signing out, Ravi's own PIN pad comes first; "Not you?" still shows everyone
+    await switchUser(t);
+    expect(find.text('Hello, Ravi'), findsOneWidget);
+    await t.tap(find.byKey(const Key('not-you')));
+    await t.pumpAndSettle();
+    expect(find.text('Who is working?'), findsOneWidget);
+  });
+
+  testWidgets('S1: a main device that does not say who joined (older app): "Who is working?" as before', (t) async {
+    t.view.physicalSize = tablet;
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(ProviderScope(overrides: [
+      deviceStoreProvider.overrideWithValue(MemoryDeviceStore()),
+      hubApiFactoryProvider.overrideWithValue((_) => FakeHubApi()),
+      joinHubFnProvider.overrideWithValue(({required email, required pin, required deviceName, required platform, host, choose}) async =>
+          const JoinedHub(baseUrl: 'https://10.0.0.5:8443/hub/v1', deviceToken: 'issued-device-token', fingerprint: 'AA:BB')),
+    ], child: const PosApp()));
+    await t.pumpAndSettle();
+    await t.enterText(find.byKey(const Key('setup-email')), 'ravi@demo.test');
+    await t.enterText(find.byKey(const Key('setup-secret')), '1234');
+    await t.tap(find.byKey(const Key('setup-sign-in')));
+    await t.pumpAndSettle();
+    expect(find.text('Who is working?'), findsOneWidget);
   });
 
   testWidgets('S1: no main device on the Wi-Fi: a clear message and an address box; a wrong PIN shows the hub\'s refusal', (t) async {
