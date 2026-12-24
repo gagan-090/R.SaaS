@@ -7,6 +7,17 @@ import 'package:rsaas_pos/hub/hub_api.dart';
 /// In-memory hub with the same rules the real hub enforces (reason required, occupied tables, idempotent payments),
 /// using rsaas_core for totals so screens show real numbers.
 class FakeHubApi extends HubApi {
+  final joinRequestList = <Json>[]; // phones waiting for the owner's approval (main device)
+  final joinDecisions = <String, bool>{};
+
+  @override
+  Future<List<Json>> joinRequests() async => joinRequestList;
+  @override
+  Future<Json> decideJoinRequest(String requestId, {required bool approve}) async {
+    joinDecisions[requestId] = approve;
+    return {'status': approve ? 'approved' : 'denied'};
+  }
+
   final events$ = StreamController<Json>.broadcast();
   final payCalls = <String>[]; // idempotency keys received
   int failNextPayments = 0;

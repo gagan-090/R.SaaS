@@ -100,7 +100,10 @@ the first that answers. When none does (a floor on another router or ISP), they 
 the hub long-polls `POST /relay/hub/poll` with its cloud token, the API queues device calls made to
 `/relay/b/<branchId>/hub/v1/*`, the hub runs them through its own handler (same device/PIN/permission checks) and
 answers via `POST /relay/hub/reply`; live events are long-polled from `/relay/b/<branchId>/events`. Joining with
-email + PIN is not relayed. The queue is in memory (one API instance).
+email + PIN is never forwarded by the generic relay. A phone with no route asks through `POST /relay/join-requests`; the hub
+checks the PIN and holds the request until the owner approves or denies it on the main device (`/pairing/staff-requests`,
+local only); the phone polls `/relay/b/<branchId>/join-requests/<id>` and gets its token once. Requests expire after 5 min.
+The queue is in memory (one API instance).
 
 ## One main device per floor (plan feature multi_floor_hub)
 Each floor can have its own main device; it is the only writer for its floor's tables and orders and works offline for

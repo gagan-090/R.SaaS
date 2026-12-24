@@ -128,6 +128,31 @@ export class RelayService implements OnModuleDestroy {
     return !!b && (b.pollers.length > 0 || Date.now() - b.lastPollAt < HUB_GONE_MS);
   }
 
+  /** The answer of a relayed call, decoded: status and JSON body. */
+  decodeResponse(r: RelayResponse): { status: number; body: unknown } {
+    const text = r.bodyB64 ? Buffer.from(r.bodyB64, 'base64').toString('utf8') : '';
+    return { status: r.status, body: text ? JSON.parse(text) : {} };
+  }
+
+  /**
+   * A phone with no route to the main device asks to join with an employee's email + PIN. The branch is the user's
+   * first branch with a main device online; the main device checks the PIN and waits for the owner's approval.
+   */
+  async joinRequest(b: { email: string; pin: string; deviceName: string; platform: string }) {
+    const user = await this.db.platform((tx) => tx.user.findFirst({
+      where: { email: { equals: b.email, mode: 'insensitive' } },
+      select: { tenantId: true, roles: { select: { branchIds: true } } },
+    }));
+    if (!user) throw unauthorized('invalid_credentials', 'Wrong email or PIN, or this person is not on this restaurant\'s staff list.');
+    const branches = await this.db.platform((tx) => tx.branch.findMany({ where: { tenantId: user.tenantId }, select: { id: true }, orderBy: { code: 'asc' } }));
+    const wide = user.roles.some((r) => r.branchIds.length === 0); // empty = all branches
+    const allowed = new Set(user.roles.flatMap((r) => r.branchIds));
+    const branch = branches.find((br) => (wide || allowed.has(br.id)) && this.hubOnline(br.id));
+    if (!branch) throw new AppError(HttpStatus.SERVICE_UNAVAILABLE, 'hub_offline', 'The restaurant\'s main device is not online. Open BhojMitra on the main device, then try again.');
+    const r = await this.call(branch.id, { method: 'POST', path: 'pairing/staff-requests', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }, 30_000);
+    return { branchId: branch.id, ...this.decodeResponse(r) };
+  }
+
   /** Forwards one device request to the branch's main device and waits for its answer. */
   call(branchId: string, req: Omit<RelayRequest, 'id'>, timeoutMs: number): Promise<RelayResponse> {
     if (!this.hubOnline(branchId)) return Promise.reject(offline());

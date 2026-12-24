@@ -152,6 +152,31 @@ class HubServer {
           preview ? 200 : 201);
     });
 
+    // a phone with no route to this main device asks through the cloud relay; the owner approves it here, on the main device
+    r.post('/pairing/staff-requests', (Request q) async {
+      if (q.headers[relayHeader] == null) throw HubError(400, 'use_staff_claim', 'Join on the restaurant Wi-Fi with email + PIN');
+      final b = await _body(q);
+      return _json(await hub.requestStaffJoin('${b['email'] ?? ''}', '${b['pin'] ?? ''}', '${b['deviceName'] ?? 'Device'}', '${b['platform'] ?? ''}'), 202);
+    });
+    r.get('/pairing/staff-requests/<id>', (Request q, String id) async {
+      final s = hub.joinRequestStatus(id);
+      if (s == null) throw HubError(404, 'not_found', 'This request expired. Sign in again.');
+      return _json(s);
+    });
+    r.get('/pairing/staff-requests', (Request q) async {
+      if (q.headers[relayHeader] != null) throw HubError(403, 'not_relayed', 'Approve new devices on the main device');
+      final a = await _staff(q);
+      a.require('staff.manage');
+      return _json({'requests': hub.pendingJoinRequests()});
+    });
+    r.post('/pairing/staff-requests/<id>/decide', (Request q, String id) async {
+      if (q.headers[relayHeader] != null) throw HubError(403, 'not_relayed', 'Approve new devices on the main device');
+      final a = await _staff(q);
+      a.require('staff.manage');
+      final b = await _body(q);
+      return _json(await hub.decideJoinRequest(id, approve: b['approve'] == true));
+    });
+
     // ---- session
     r.post('/session/login', (Request q) async {
       final deviceId = await hub.authenticateDevice(q.headers['x-device-token']);

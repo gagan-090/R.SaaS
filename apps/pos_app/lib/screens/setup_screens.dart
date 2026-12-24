@@ -104,10 +104,27 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
       _status = 'Looking for your restaurant\'s main device on this Wi-Fi…';
     });
     try {
-      final joined = await ref.read(joinHubFnProvider)(email: email, pin: secret, deviceName: _deviceName, platform: _platform, host: _showAddress ? _hubAddress.text : null,
+      var joined = await ref.read(joinHubFnProvider)(email: email, pin: secret, deviceName: _deviceName, platform: _platform, host: _showAddress ? _hubAddress.text : null,
           choose: (hubs) => _pick<ProbedHub>('Which floor is this device for?', [
                 for (final h in hubs) (h, '${h.info['floorName'] ?? h.info['hubName'] ?? h.host}', 'Main device: ${h.info['hubName'] ?? h.host}'),
               ]));
+      if (joined == null && _cloud.text.trim().isNotEmpty) {
+        // no main device on this Wi-Fi: the owner approves this phone on the main device, from any network
+        try {
+          joined = await joinThroughCloud(cloudUrl: _cloud.text, email: email, pin: secret, deviceName: _deviceName, platform: _platform,
+              onStatus: (t) {
+            if (mounted) setState(() => _status = t);
+          });
+        } on HubApiException catch (e) {
+          // the cloud answered for the restaurant (main device offline, wrong PIN, denied…): say so; anything else
+          // (no internet, a server error) gets the Wi-Fi message below, which says what to do
+          const answers = {'hub_offline', 'invalid_credentials', 'too_many_attempts', 'too_many_requests', 'denied', 'timeout', 'expired'};
+          if (answers.contains(e.code)) rethrow;
+          joined = null;
+        } catch (_) {
+          joined = null; // no internet here either
+        }
+      }
       if (joined == null) {
         setState(() {
           _showAddress = true;
@@ -121,7 +138,7 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
       // the same email + PIN signs the person in: no "Who is working?" step after joining
       ref.read(joinPinProvider.notifier).state = joined.userId == null ? null : secret;
       await ref.read(setupProvider.notifier).save(DeviceSetup(hubBaseUrl: joined.baseUrl, deviceToken: joined.deviceToken, fingerprint: joined.fingerprint,
-          devicePass: joined.devicePass, userId: joined.userId));
+          devicePass: joined.devicePass, userId: joined.userId, relayUrl: joined.relay ? joined.baseUrl : null));
     } catch (e) {
       if (mounted) setState(() => _error = errText(e));
     } finally {

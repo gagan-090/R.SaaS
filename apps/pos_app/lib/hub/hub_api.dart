@@ -53,6 +53,10 @@ abstract class HubApi {
   Future<List<Json>> bills(DateTime day);
   Future<Json> syncStatus();
 
+  /// Phones that asked to join through the cloud (no Wi-Fi route): the owner approves or denies them on this main device.
+  Future<List<Json>> joinRequests();
+  Future<Json> decideJoinRequest(String requestId, {required bool approve});
+
   /// The owner chose this device in the console as the new main device: {pending, code, cloudUrl} from the hub.
   Future<Json> promotion();
   Stream<Json> events();
@@ -348,6 +352,12 @@ class HttpHubApi extends HubApi {
   }
 
   @override
+  Future<List<Json>> joinRequests() async => ((await _send('GET', '/pairing/staff-requests') as Map)['requests'] as List).cast<Json>();
+  @override
+  Future<Json> decideJoinRequest(String requestId, {required bool approve}) async =>
+      await _send('POST', '/pairing/staff-requests/$requestId/decide', body: {'approve': approve}) as Json;
+
+  @override
   Future<Json> health() async => await _send('GET', '/health') as Json;
   @override
   Future<List<Json>> staff() async => (await _send('GET', '/staff') as List).cast<Json>();
@@ -533,10 +543,48 @@ Future<String> claimPairing(PairingPayload p, {required String deviceName, requi
 
 /// A device that joined the main device: where the hub is, the pinned certificate and this device's token.
 class JoinedHub {
-  const JoinedHub({required this.baseUrl, required this.deviceToken, required this.fingerprint, this.restaurant, this.userName, this.devicePass, this.userId});
-  final String baseUrl, deviceToken, fingerprint;
+  const JoinedHub({required this.baseUrl, required this.deviceToken, required this.fingerprint, this.restaurant, this.userName, this.devicePass, this.userId, this.relay = false});
+  final String baseUrl, deviceToken;
+  final String? fingerprint;
   final String? devicePass;
   final String? restaurant, userName, userId;
+  /// Joined through the cloud relay (no Wi-Fi route to the main device): [baseUrl] is the relay address.
+  final bool relay;
+}
+
+/// No main device answers on this Wi-Fi: the phone asks the cloud to pass the request to the restaurant's main device,
+/// then waits (up to [timeout]) for the owner to approve it there. Works from any network; the PIN never reaches a
+/// device without the owner's approval.
+Future<JoinedHub> joinThroughCloud({required String cloudUrl, required String email, required String pin, required String deviceName,
+    required String platform, void Function(String status)? onStatus, Duration every = const Duration(seconds: 2),
+    Duration timeout = const Duration(minutes: 5), http.Client? client}) async {
+  final cloud = cloudUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  final c = client ?? http.Client();
+  try {
+    final res = await c.post(Uri.parse('$cloud/relay/join-requests'), headers: {'content-type': 'application/json'},
+        body: jsonEncode({'email': email.trim(), 'pin': pin, 'deviceName': deviceName, 'platform': platform})).timeout(const Duration(seconds: 40));
+    final body = res.body.isEmpty ? const {} : jsonDecode(res.body) as Map;
+    if (res.statusCode >= 400) throw HubApiException(res.statusCode, '${body['code'] ?? 'error'}', '${body['message'] ?? 'Could not reach the main device'}');
+    final branchId = '${body['branchId']}', requestId = '${body['requestId']}';
+    onStatus?.call('Waiting for the owner to approve this phone on the main device…');
+    final end = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(end)) {
+      await Future<void>.delayed(every);
+      final r = await c.get(Uri.parse('$cloud/relay/b/$branchId/join-requests/$requestId')).timeout(const Duration(seconds: 20));
+      final s = r.body.isEmpty ? const {} : jsonDecode(r.body) as Map;
+      if (r.statusCode == 404) throw HubApiException(404, 'expired', 'This request expired. Sign in again.');
+      if (r.statusCode >= 400) throw HubApiException(r.statusCode, '${s['code'] ?? 'error'}', '${s['message'] ?? 'Could not reach the main device'}');
+      if (s['status'] == 'denied') throw HubApiException(403, 'denied', 'The owner did not approve this phone.');
+      if (s['status'] == 'approved') {
+        final user = s['user'] as Map?;
+        return JoinedHub(baseUrl: relayUrlFor(cloud, branchId), deviceToken: s['deviceToken'] as String, fingerprint: null,
+            userName: user?['name'] as String?, devicePass: s['devicePass'] as String?, userId: user?['id'] as String?, relay: true);
+      }
+    }
+    throw HubApiException(408, 'timeout', 'The owner did not answer in time. Ask them to approve this phone on the main device, then try again.');
+  } finally {
+    if (client == null) c.close();
+  }
 }
 
 /// Finds the restaurant's main device on this Wi-Fi and joins it with the person's email + POS PIN (no pairing code,

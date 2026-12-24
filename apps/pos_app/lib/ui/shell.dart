@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:rsaas_ui_kit/rsaas_ui_kit.dart';
@@ -157,6 +159,68 @@ class PosShell extends ConsumerStatefulWidget {
 class _PosShellState extends ConsumerState<PosShell> {
   int _index = 0;
   final _visits = <String, int>{}; // re-opening a tab reloads it, so Bills / Kitchen are never stale
+
+  // phones asking to join through the cloud: the owner sees each one on the main device and approves or denies it
+  Timer? _joinWatch;
+  final _asked = <String>{};
+  bool _joinDialogOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _joinWatch = Timer.periodic(const Duration(seconds: 3), (_) => _checkJoinRequests());
+  }
+
+  @override
+  void dispose() {
+    _joinWatch?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _checkJoinRequests() async {
+    if (!mounted || _joinDialogOpen) return;
+    final s = ref.read(sessionProvider);
+    final api = ref.read(hubApiProvider);
+    final isMain = ref.read(setupProvider).valueOrNull?.isHub ?? false;
+    if (s == null || api == null || !isMain || !s.can('staff.manage')) return;
+    final List<Json> requests;
+    try {
+      requests = await api.joinRequests();
+    } catch (_) {
+      return; // the main device is busy or restarting: ask again in a few seconds
+    }
+    Json? next;
+    for (final r in requests) {
+      if (!_asked.contains(r['requestId'])) {
+        next = r;
+        break;
+      }
+    }
+    if (next == null || !mounted) return;
+    final id = '${next['requestId']}';
+    _asked.add(id);
+    _joinDialogOpen = true;
+    final approve = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        key: const Key('join-request-dialog'),
+        title: const Text('Approve this phone?'),
+        content: Text('${next!['userName'] ?? 'A staff member'} is signing in on ${next['deviceName'] ?? 'a new phone'} '
+            '(${next['platform'] ?? 'phone'}) from another network. Allow it to join this restaurant?'),
+        actions: [
+          TextButton(key: const Key('join-deny'), onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Deny')),
+          FilledButton(key: const Key('join-approve'), onPressed: () => Navigator.of(ctx).pop(true), child: const Text('Approve')),
+        ],
+      ),
+    );
+    _joinDialogOpen = false;
+    try {
+      await api.decideJoinRequest(id, approve: approve ?? false);
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(errText(e))));
+    }
+  }
 
   void _select(List<_Dest> dest, int v) => setState(() {
         _index = v;

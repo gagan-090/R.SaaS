@@ -20,6 +20,12 @@ const ReplyBody = z.object({
     .default([]),
   events: z.array(z.record(z.string(), z.unknown())).max(200).default([]),
 });
+const JoinBody = z.object({
+  email: z.string().trim().max(200).email(),
+  pin: z.string().regex(/^\d{4,8}$/),
+  deviceName: z.string().trim().max(80).default('Device'),
+  platform: z.string().max(20).default('android'),
+});
 const EventsQuery = z.object({ after: z.string().regex(/^\d{1,12}$/).optional() });
 
 /** Only these request headers reach the main device; it adds its own relay marker. */
@@ -55,6 +61,26 @@ export class RelayController {
   async reply(@Headers('x-device-token') token: string | undefined, @Body(zbody(ReplyBody)) b: z.infer<typeof ReplyBody>) {
     this.relay.reply(await this.relay.authenticateHub(token), b.responses, b.events);
     return { ok: true };
+  }
+
+  /** A phone with no route to the main device asks to join with email + PIN; the owner approves it on the main device. */
+  @Public()
+  @Post('join-requests')
+  @ApiBody(apiBody(JoinBody))
+  async joinRequest(@Body(zbody(JoinBody)) b: z.infer<typeof JoinBody>, @Res() res: Response) {
+    const r = await this.relay.joinRequest(b);
+    res.status(r.status).json({ ...(r.body as object), branchId: r.branchId });
+  }
+
+  /** The phone waits here for the owner's answer: {status: pending | approved | denied}; an approval carries the token. */
+  @Public()
+  @SkipThrottle()
+  @Get('b/:branchId/join-requests/:requestId')
+  async joinStatus(@Param('branchId', ParseUUIDPipe) branchId: string, @Param('requestId') requestId: string, @Res() res: Response) {
+    if (!/^[A-Za-z0-9_-]{30,80}$/.test(requestId)) throw badRequest('bad_request_id', 'Bad request id');
+    const r = await this.relay.call(branchId, { method: 'GET', path: `pairing/staff-requests/${requestId}`, headers: {} }, 15_000);
+    const d = this.relay.decodeResponse(r);
+    res.status(d.status).json(d.body);
   }
 
   /** Live events for a relay device (instead of the hub WebSocket). */

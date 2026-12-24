@@ -266,25 +266,90 @@ class HubService {
   /// [preview]: only check the email + PIN and say who it is and their usual floor (the device picks which floor's
   /// main device to join when several answer); no device is added.
   Future<Map<String, Object?>> claimWithStaff(String email, String pin, String name, String platform, {bool preview = false}) => _tx(() async {
-        final key = email.trim().toLowerCase();
-        final f = _joinFailures[key];
-        if (f != null && f.$1 >= 5 && clock().isBefore(f.$2)) {
-          throw HubError(429, 'too_many_attempts', 'Too many wrong PINs. Wait 5 minutes and try again.');
-        }
-        final u = key.isEmpty ? null : await db.selectOne('SELECT * FROM users WHERE email = ?', [key]);
-        if (u == null || u['status'] != 'active' || u['pin_hash'] == null || !verifyArgon2(u['pin_hash']! as String, pin)) {
-          final n = (f == null || clock().isAfter(f.$2) ? 0 : f.$1) + 1;
-          _joinFailures[key] = (n, clock().add(const Duration(minutes: 5)));
-          throw unauthorized('invalid_credentials', 'Wrong email or PIN, or this person is not on this restaurant\'s staff list.');
-        }
-        _joinFailures.remove(key);
+        final user = await _verifyStaff(email, pin);
         await _notRetired();
-        final user = {'id': u['id'], 'name': u['name'], 'assignedFloorId': u['assigned_floor_id']};
         if (preview) return {'user': user};
         await _checkNewDevice(platform);
-        final d = await _addDevice(name, platform, userId: u['id']! as String);
+        final d = await _addDevice(name, platform, userId: user['id']! as String);
         return {...d, 'user': user};
       });
+
+  /// Checks an employee's email + PIN against the staff list last synced from the cloud (5 wrong PINs lock the email).
+  Future<Map<String, Object?>> _verifyStaff(String email, String pin) async {
+    final key = email.trim().toLowerCase();
+    final f = _joinFailures[key];
+    if (f != null && f.$1 >= 5 && clock().isBefore(f.$2)) {
+      throw HubError(429, 'too_many_attempts', 'Too many wrong PINs. Wait 5 minutes and try again.');
+    }
+    final u = key.isEmpty ? null : await db.selectOne('SELECT * FROM users WHERE email = ?', [key]);
+    if (u == null || u['status'] != 'active' || u['pin_hash'] == null || !verifyArgon2(u['pin_hash']! as String, pin)) {
+      final n = (f == null || clock().isAfter(f.$2) ? 0 : f.$1) + 1;
+      _joinFailures[key] = (n, clock().add(const Duration(minutes: 5)));
+      throw unauthorized('invalid_credentials', 'Wrong email or PIN, or this person is not on this restaurant\'s staff list.');
+    }
+    _joinFailures.remove(key);
+    return {'id': u['id'], 'name': u['name'], 'assignedFloorId': u['assigned_floor_id']};
+  }
+
+  /// A phone with no Wi-Fi route to this main device asks to join through the cloud relay. Email + PIN are checked here
+  /// first; the owner then approves or denies it on this main device, and the phone gets its token only after approval.
+  /// In memory: a restart drops the pending requests and the phone asks again.
+  final Map<String, _JoinRequest> _joinRequests = {};
+
+  void _pruneJoinRequests() => _joinRequests.removeWhere((_, r) => clock().isAfter(r.expiresAt));
+
+  Future<Map<String, Object?>> requestStaffJoin(String email, String pin, String name, String platform) => _tx(() async {
+        _pruneJoinRequests();
+        final user = await _verifyStaff(email, pin);
+        await _notRetired();
+        final uid = user['id']! as String;
+        _joinRequests.removeWhere((_, r) => r.userId == uid && r.status == _JoinStatus.pending);
+        if (_joinRequests.values.where((r) => r.status == _JoinStatus.pending).length >= 10) {
+          throw HubError(429, 'too_many_requests', 'Too many devices are waiting for approval on the main device. Try again shortly.');
+        }
+        final r = _JoinRequest(uuidv7(), randomToken(), uid, user['name'] as String?, name, platform, clock().add(const Duration(minutes: 5)));
+        _joinRequests[r.id] = r;
+        // no secret in the event: events reach every connected device; the owner's list is staff.manage-only
+        _events.add(HubEvent('pairing.request', const {}));
+        return {'requestId': r.pollSecret, 'user': {'name': user['name']}, 'expiresAt': r.expiresAt.toIso8601String()};
+      });
+
+  /// The owner's approval list on this main device: who is asking and from which device.
+  List<Map<String, Object?>> pendingJoinRequests() {
+    _pruneJoinRequests();
+    return [
+      for (final r in _joinRequests.values)
+        if (r.status == _JoinStatus.pending)
+          {'requestId': r.id, 'deviceName': r.deviceName, 'platform': r.platform, 'userName': r.userName, 'expiresAt': r.expiresAt.toIso8601String()},
+    ];
+  }
+
+  /// The owner approves (the device is added; the phone receives its token on its next poll) or denies a request.
+  Future<Map<String, Object?>> decideJoinRequest(String id, {required bool approve}) => _tx(() async {
+        _pruneJoinRequests();
+        final r = _joinRequests[id];
+        if (r == null || r.status != _JoinStatus.pending) throw HubError(404, 'not_found', 'This request is no longer waiting for approval');
+        if (!approve) {
+          r.status = _JoinStatus.denied;
+          return {'status': 'denied'};
+        }
+        await _checkNewDevice(r.platform);
+        final d = await _addDevice(r.deviceName, r.platform, userId: r.userId);
+        r.status = _JoinStatus.approved;
+        r.result = {...d, 'user': {'id': r.userId, 'name': r.userName}};
+        return {'status': 'approved'};
+      });
+
+  /// The phone's poll, by its secret [pollSecret] (returned only to that phone): pending, denied, or approved. The token
+  /// of an approved request is handed over once.
+  Map<String, Object?>? joinRequestStatus(String pollSecret) {
+    _pruneJoinRequests();
+    final r = _joinRequests.values.where((x) => x.pollSecret == pollSecret).firstOrNull;
+    if (r == null) return null;
+    if (r.status == _JoinStatus.pending) return {'status': 'pending'};
+    _joinRequests.remove(r.id);
+    return r.status == _JoinStatus.approved ? {'status': 'approved', ...r.result!} : {'status': 'denied'};
+  }
 
   /// Registers the hub's own device (no code needed — it is the hub). Returns its device token.
   Future<String> registerSelf(String name, String platform) async {
@@ -1516,4 +1581,22 @@ class HubService {
   Future<void> close() async {
     await _events.close();
   }
+}
+
+enum _JoinStatus { pending, approved, denied }
+
+/// One phone waiting for the owner's approval on the main device (see [HubService.requestStaffJoin]).
+class _JoinRequest {
+  _JoinRequest(this.id, this.pollSecret, this.userId, this.userName, this.deviceName, this.platform, this.expiresAt);
+  /// Public id for the owner's approval list and decide calls.
+  final String id;
+  /// Secret the phone polls with; never sent to devices other than the one that asked.
+  final String pollSecret;
+  final String userId;
+  final String? userName;
+  final String deviceName;
+  final String platform;
+  final DateTime expiresAt;
+  _JoinStatus status = _JoinStatus.pending;
+  Map<String, Object?>? result;
 }
