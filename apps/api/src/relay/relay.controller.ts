@@ -1,9 +1,9 @@
 import { All, Body, Controller, Get, Headers, HttpCode, Param, ParseUUIDPipe, Post, Query, Req, Res } from '@nestjs/common';
 import { ApiBody, ApiExcludeEndpoint, ApiTags } from '@nestjs/swagger';
-import { SkipThrottle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { Public } from '../common/decorators';
+import { authLimit, Public } from '../common/decorators';
 import { badRequest, forbidden } from '../common/errors';
 import { apiBody, zbody, ZodPipe } from '../common/validation';
 import { RelayService } from './relay.service';
@@ -65,6 +65,7 @@ export class RelayController {
 
   /** A phone with no route to the main device asks to join with email + PIN; the owner approves it on the main device. */
   @Public()
+  @Throttle(authLimit())
   @Post('join-requests')
   @ApiBody(apiBody(JoinBody))
   async joinRequest(@Body(zbody(JoinBody)) b: z.infer<typeof JoinBody>, @Res() res: Response) {
@@ -73,8 +74,9 @@ export class RelayController {
   }
 
   /** The phone waits here for the owner's answer: {status: pending | approved | denied}; an approval carries the token. */
+  // a phone polls every 2 s: 60 a minute leaves room; unknown ids are refused by the hub without a token
   @Public()
-  @SkipThrottle()
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @Get('b/:branchId/join-requests/:requestId')
   async joinStatus(@Param('branchId', ParseUUIDPipe) branchId: string, @Param('requestId') requestId: string, @Res() res: Response) {
     if (!/^[A-Za-z0-9_-]{30,80}$/.test(requestId)) throw badRequest('bad_request_id', 'Bad request id');

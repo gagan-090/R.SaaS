@@ -58,6 +58,8 @@ void main() {
       expect((await relayed('POST', 'pairing/staff-requests', json: body('0000')))['status'], 401);
     }
     expect((await relayed('POST', 'pairing/staff-requests', json: body(Harness.pins[Harness.cashier]!)))['status'], 429);
+    // the restaurant's own Wi-Fi keeps its own counter: internet guesses do not lock it out
+    expect((await h.post('/pairing/staff-claim', body: {...body(Harness.pins[Harness.cashier]!), 'preview': true})).status, 200);
   });
 
   test('only the main device\'s own staff can list or approve; a request is refused on the Wi-Fi route', () async {

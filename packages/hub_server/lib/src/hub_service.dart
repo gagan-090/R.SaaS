@@ -275,19 +275,21 @@ class HubService {
       });
 
   /// Checks an employee's email + PIN against the staff list last synced from the cloud (5 wrong PINs lock the email).
-  Future<Map<String, Object?>> _verifyStaff(String email, String pin) async {
+  /// [relayed] keeps its own counter: wrong PINs from the internet never lock the restaurant's own Wi-Fi join out.
+  Future<Map<String, Object?>> _verifyStaff(String email, String pin, {bool relayed = false}) async {
     final key = email.trim().toLowerCase();
-    final f = _joinFailures[key];
+    final counter = '${relayed ? 'relay' : 'lan'}:$key';
+    final f = _joinFailures[counter];
     if (f != null && f.$1 >= 5 && clock().isBefore(f.$2)) {
       throw HubError(429, 'too_many_attempts', 'Too many wrong PINs. Wait 5 minutes and try again.');
     }
     final u = key.isEmpty ? null : await db.selectOne('SELECT * FROM users WHERE email = ?', [key]);
     if (u == null || u['status'] != 'active' || u['pin_hash'] == null || !verifyArgon2(u['pin_hash']! as String, pin)) {
       final n = (f == null || clock().isAfter(f.$2) ? 0 : f.$1) + 1;
-      _joinFailures[key] = (n, clock().add(const Duration(minutes: 5)));
+      _joinFailures[counter] = (n, clock().add(const Duration(minutes: 5)));
       throw unauthorized('invalid_credentials', 'Wrong email or PIN, or this person is not on this restaurant\'s staff list.');
     }
-    _joinFailures.remove(key);
+    _joinFailures.remove(counter);
     return {'id': u['id'], 'name': u['name'], 'assignedFloorId': u['assigned_floor_id']};
   }
 
@@ -300,7 +302,7 @@ class HubService {
 
   Future<Map<String, Object?>> requestStaffJoin(String email, String pin, String name, String platform) => _tx(() async {
         _pruneJoinRequests();
-        final user = await _verifyStaff(email, pin);
+        final user = await _verifyStaff(email, pin, relayed: true);
         await _notRetired();
         final uid = user['id']! as String;
         _joinRequests.removeWhere((_, r) => r.userId == uid && r.status == _JoinStatus.pending);
