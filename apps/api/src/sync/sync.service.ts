@@ -122,6 +122,11 @@ export class SyncService {
     if (!d || d.revokedAt) throw unauthorized('invalid_device_token', 'Unknown or revoked device');
     const t = await this.db.platform((tx) => tx.restaurantTenant.findUnique({ where: { id: d.tenantId }, select: { status: true } }));
     if (t?.status === 'archived' || t?.status === 'deleted') throw unauthorized('restaurant_closed', 'This restaurant is closed');
+    if (d.recoveredByUserId) {
+      // a recovered main device lives only while its Super Main Device stays active and keeps the flag: turning either off stops it at once
+      const sm = await this.db.platform((tx) => tx.user.findUnique({ where: { id: d.recoveredByUserId! }, select: { status: true, superMainDevice: true } }));
+      if (!sm || sm.status !== 'active' || !sm.superMainDevice) throw unauthorized('recovery_revoked', 'This main device was revoked: its Super Main Device is no longer active');
+    }
     await this.db.tenant(d.tenantId, (tx) => tx.device.update({ where: { id: d.id }, data: { lastSeenAt: new Date() } }));
     return { deviceId: d.id, tenantId: d.tenantId, branchId: d.branchId, recoveredByUserId: d.recoveredByUserId };
   }
@@ -308,7 +313,7 @@ export class SyncService {
       const isPrimary = await this.demoteHubs(tx, old.branchId, floorId);
       await tx.device.update({ where: { id: old.id }, data: { promotion: Prisma.DbNull } });
       const dev = await tx.device.create({
-        data: { name: name ?? pr.name ?? 'Main device', platform, branchId: old.branchId, tenantId: old.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId, isPrimary },
+        data: { name: name ?? pr.name ?? 'Main device', platform, branchId: old.branchId, tenantId: old.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId, isPrimary, recoveredByUserId: old.recoveredByUserId },
       });
       return { dev, branch: await tx.branch.findUniqueOrThrow({ where: { id: old.branchId } }) };
     });
