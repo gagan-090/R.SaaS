@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Ip, Post, Query } from '@nestjs/common';
+import * as argon2 from 'argon2';
 import { ApiBody, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import type { Actor, AuditDetails } from '../common/actor';
@@ -10,7 +11,20 @@ import { AppError, badRequest, forbidden, notFound } from '../common/errors';
 import { loadEnv } from '../config/env';
 import { apiBody, zbody, ZodPipe } from '../common/validation';
 import { DbService } from '../db/db.service';
+import { AuditService } from '../common/audit.service';
+import { AuthService } from '../auth/auth.service';
+import { LicenseService } from '../licensing/license.service';
+import { RelayService } from '../relay/relay.service';
 import { SyncService } from './sync.service';
+
+const RecoverHubBody = z.object({
+  email: z.string().trim().toLowerCase().email(),
+  pin: z.string().regex(/^\d{4,8}$/, 'PIN is 4 to 8 digits'),
+  name: z.string().trim().min(1).max(60),
+  platform: z.enum(['windows', 'android', 'ios']),
+});
+// a device that is still talking to the cloud counts as online even if the relay has not seen its poll yet
+const HUB_LIVE_MS = 3 * 60_000;
 
 const RegisterHubBody = z.object({
   branchId: z.string().uuid().optional(), // optional when the restaurant has exactly one branch (Standard / Professional)
@@ -54,7 +68,7 @@ const HistoryQuery = z.object({ after: z.string().regex(/^\d{4}-\d\d-\d\dT[\d:.]
 @ApiTags('sync')
 @Controller()
 export class SyncController {
-  constructor(private sync: SyncService, private db: DbService) {}
+  constructor(private sync: SyncService, private db: DbService, private relay: RelayService, private auth: AuthService, private audit: AuditService, private licenses: LicenseService) {}
 
   /** IT Admin/Owner registers this branch's hub device; the returned token is shown once and stored only as a hash. */
   @RequirePermissions('device.manage')
@@ -87,6 +101,59 @@ export class SyncController {
     Object.assign(audit, { branchId: branch.id, objectType: 'device', objectId: dev.id, after: { name: b.name, platform: b.platform, isHub: true, floorId: dev.floorId } });
     // The public key is not secret: the hub needs it to verify license tokens offline.
     return { deviceId: dev.id, deviceToken: token, branchId: branch.id, branchCode: branch.code, licensePublicKey: loadEnv().LICENSE_PUBLIC_KEY };
+  }
+
+  /**
+   * Super Main Device recovery: a person the owner made Super Main Device signs in with email + PIN on a phone and that
+   * phone becomes the branch's main device again (after a reset, a Wi-Fi change or a new phone). Refused while the
+   * main device is still online, so it never takes the hub from a working one.
+   */
+  @Public()
+  @Throttle(authLimit())
+  @Post('devices/recover-hub')
+  @HttpCode(201)
+  @ApiBody(apiBody(RecoverHubBody))
+  async recoverHub(@Body(zbody(RecoverHubBody)) b: z.infer<typeof RecoverHubBody>, @Ip() ip: string, @Headers('user-agent') ua?: string) {
+    const meta = { ip, userAgent: ua };
+    const invalid = () => new AppError(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Invalid email or PIN');
+    const user = await this.db.platform((tx) => tx.user.findUnique({ where: { email: b.email }, include: { roles: true, tenant: true } }));
+    if (!user) {
+      await argon2.hash(b.pin).catch(() => undefined); // same timing as a real check
+      throw invalid();
+    }
+    if (user.lockedUntil && user.lockedUntil > new Date()) throw new AppError(HttpStatus.UNAUTHORIZED, 'account_locked', 'Too many wrong PINs. Try again in 15 minutes or ask the owner to unlock you.');
+    const valid = !!user.pinHash && (await argon2.verify(user.pinHash, b.pin).catch(() => false));
+    if (!valid) {
+      await this.auth.registerFailure({ typ: 'user', id: user.id, tid: user.tenantId });
+      throw invalid();
+    }
+    if (user.status !== 'active' || user.tenant.status !== 'active' || !user.superMainDevice) {
+      throw new AppError(HttpStatus.FORBIDDEN, 'not_super_main', 'Only a Super Main Device can make this phone the main device. Ask the owner.');
+    }
+    const ent = await this.db.tenant(user.tenantId, (tx) => this.licenses.entitlement(tx, user.tenantId));
+    if (!ent.features.includes('offline.single')) throw forbidden('feature_not_in_plan', 'The main device is not in your plan');
+    const scope = user.roles[0]?.branchIds ?? [];
+    const token = randomToken(32);
+    const r = await this.db.tenant(user.tenantId, async (tx) => {
+      const branches = await tx.branch.findMany({ where: scope.length ? { id: { in: scope } } : {} });
+      if (branches.length !== 1) throw badRequest('branch_required', 'This restaurant has several branches; ask the owner to set the main device');
+      const branch = branches[0]!;
+      const hubs = await tx.device.findMany({ where: { branchId: branch.id, isHub: true, revokedAt: null } });
+      const live = hubs.some((h) => h.lastSeenAt && Date.now() - h.lastSeenAt.getTime() < HUB_LIVE_MS);
+      if (live || this.relay.hubOnline(branch.id)) {
+        throw new AppError(HttpStatus.CONFLICT, 'hub_online', 'The main device is still online. Sign in on the restaurant Wi-Fi to join it.');
+      }
+      if (hubs.length > 1) throw new AppError(HttpStatus.CONFLICT, 'several_main_devices', 'This restaurant has several main devices. Ask the owner to set them up in the web console.');
+      const floorId = hubs[0]?.floorId ?? null;
+      const isPrimary = await this.sync.demoteHubs(tx, branch.id, floorId);
+      const dev = await tx.device.create({
+        data: { name: b.name, platform: b.platform, branchId: branch.id, tenantId: user.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId, isPrimary },
+      });
+      return { dev, branch };
+    });
+    await this.audit.record({ action: 'device.hub_recovered', tenantId: user.tenantId, branchId: r.branch.id, objectType: 'device', objectId: r.dev.id, after: { name: b.name, platform: b.platform, isHub: true } }, { type: 'user', id: user.id }, meta);
+    await this.auth.clearFailures({ typ: 'user', id: user.id, tid: user.tenantId });
+    return { deviceId: r.dev.id, deviceToken: token, branchId: r.branch.id, branchCode: r.branch.code, licensePublicKey: loadEnv().LICENSE_PUBLIC_KEY };
   }
 
   @Public()

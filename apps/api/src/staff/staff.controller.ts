@@ -73,6 +73,7 @@ const StaffPatch = z.object({
   phone: z.string().trim().max(20).nullable().optional(),
   status: z.enum(['active', 'disabled']).optional(),
   webAccess: z.boolean().optional(),
+  superMainDevice: z.boolean().optional(), // owner only: may make a phone the main device with email + PIN when none is online
   canDiscount: z.boolean().optional(),
   assignedFloorId: z.string().uuid().nullable().optional(),
 });
@@ -172,7 +173,7 @@ export class StaffController {
         const r = u.roles[0];
         return {
           id: u.id, name: u.name, email: u.email, phone: u.phone, status: u.status, hasPin: !!u.pinHash, pinSetAt: u.pinSetAt,
-          webAccess: u.webAccess, locked: !!u.lockedUntil && u.lockedUntil > new Date(), createdAt: u.createdAt,
+          webAccess: u.webAccess, superMainDevice: u.superMainDevice, locked: !!u.lockedUntil && u.lockedUntil > new Date(), createdAt: u.createdAt,
           role: r?.role ?? null, customRoleId: r?.customRoleId ?? null, customRoleName: r?.customRole?.name ?? null,
           canDiscount: u.roles.some((x) => x.extraPermissions.includes('discount.apply')), assignedFloorId: u.assignedFloorId,
         };
@@ -284,10 +285,11 @@ export class StaffController {
       }
       if (b.status === 'active' && before.status !== 'active') await this.assertUnderLimit(tx, ent, id);
       if (b.webAccess && !ent.features.includes('staff_portal')) throw forbidden('feature_not_in_plan', 'Web portal access for employees is not in your plan');
+      if (b.superMainDevice !== undefined && !this.isOwner(a)) throw forbidden('owner_only', 'Only the owner can make someone a Super Main Device');
       const after = await tx.user.update({
         where: { id },
         data: {
-          name: b.name, email: b.email, phone: b.phone, status: b.status, webAccess: b.webAccess,
+          name: b.name, email: b.email, phone: b.phone, status: b.status, webAccess: b.webAccess, superMainDevice: b.superMainDevice,
           ...(b.assignedFloorId !== undefined ? { assignedFloorId: await this.floorOf(tx, b.assignedFloorId) } : {}),
           ...(pinHash ? { pinHash, pinSetAt: new Date(), failedLoginCount: 0, lockedUntil: null } : {}),
         },

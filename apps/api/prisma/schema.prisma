@@ -319,6 +319,7 @@ model User {
   pinHash          String?              @map("pin_hash")
   status           UserStatus           @default(active)
   webAccess        Boolean              @default(false) @map("web_access") // may sign in to the web portal (email + PIN)
+  superMainDevice  Boolean              @default(false) @map("super_main_device") // owner-set: email + PIN on any phone makes it the main device again when none is online
   pinSetAt         DateTime?            @map("pin_set_at") @db.Timestamptz(3)
   failedLoginCount Int                  @default(0) @map("failed_login_count")
   lockedUntil      DateTime?            @map("locked_until") @db.Timestamptz(3)

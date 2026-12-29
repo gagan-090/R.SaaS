@@ -104,6 +104,7 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
       _status = 'Looking for your restaurant\'s main device on this Wi-Fi…';
     });
     try {
+      final cloud = _cloud.text.trim().replaceAll(RegExp(r'/$'), '');
       var joined = await ref.read(joinHubFnProvider)(email: email, pin: secret, deviceName: _deviceName, platform: _platform, host: _showAddress ? _hubAddress.text : null,
           choose: (hubs) => _pick<ProbedHub>('Which floor is this device for?', [
                 for (final h in hubs) (h, '${h.info['floorName'] ?? h.info['hubName'] ?? h.host}', 'Main device: ${h.info['hubName'] ?? h.host}'),
@@ -116,6 +117,8 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
             if (mounted) setState(() => _status = t);
           });
         } on HubApiException catch (e) {
+          // the main device is gone (reset / new phone): a Super Main Device signs in and this phone takes over
+          if (e.code == 'hub_offline' && await _recoverHub(cloud, email, secret)) return;
           // the cloud answered for the restaurant (main device offline, wrong PIN, denied…): say so; anything else
           // (no internet, a server error) gets the Wi-Fi message below, which says what to do
           const answers = {'hub_offline', 'invalid_credentials', 'too_many_attempts', 'too_many_requests', 'denied', 'timeout', 'expired'};
@@ -254,21 +257,42 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
         });
         return;
       }
-      final cfg = HubHostConfig(cloudUrl: base, cloudDeviceToken: reg['deviceToken'] as String, branchId: reg['branchId'] as String,
-          branchCode: reg['branchCode'] as String, licensePublicKey: reg['licensePublicKey'] as String);
-      final host = ref.read(hubHostProvider);
-      await host.start(cfg);
-      await ref.read(setupProvider.notifier).save(DeviceSetup(
-          hubBaseUrl: 'https://127.0.0.1:${host.port}/hub/v1', deviceToken: host.localDeviceToken!, fingerprint: host.fingerprint, hubConfig: cfg));
-      if (widget.takeOver && mounted) {
-        ref.read(sessionProvider.notifier).state = null; // sign in again on this device's own hub
-        Navigator.of(context).popUntil((r) => r.isFirst);
-      }
+      await _startHub(base, reg);
     } catch (e) {
       if (mounted) setState(() => _error = errText(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Starts this phone's own hub from the cloud's answer (register-hub or recover-hub) and saves it as this device's setup.
+  Future<void> _startHub(String base, Map<String, dynamic> reg) async {
+    final cfg = HubHostConfig(cloudUrl: base, cloudDeviceToken: reg['deviceToken'] as String, branchId: reg['branchId'] as String,
+        branchCode: reg['branchCode'] as String, licensePublicKey: reg['licensePublicKey'] as String);
+    final host = ref.read(hubHostProvider);
+    await host.start(cfg);
+    await ref.read(setupProvider.notifier).save(DeviceSetup(
+        hubBaseUrl: 'https://127.0.0.1:${host.port}/hub/v1', deviceToken: host.localDeviceToken!, fingerprint: host.fingerprint, hubConfig: cfg));
+    if (widget.takeOver && mounted) {
+      ref.read(sessionProvider.notifier).state = null; // sign in again on this device's own hub
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
+  }
+
+  /// Super Main Device: this phone replaces a main device that is offline (reset, new phone, Wi-Fi change). The cloud
+  /// refuses while the main device is still online, or when the person is not a Super Main Device: then false.
+  Future<bool> _recoverHub(String base, String email, String pin) async {
+    if (!HubHost.supported) return false;
+    final http.Response r;
+    try {
+      r = await ref.read(setupHttpClientProvider).post(Uri.parse('$base/devices/recover-hub'), headers: {'content-type': 'application/json'},
+          body: jsonEncode({'email': email, 'pin': pin, 'name': _deviceName, 'platform': _platform})).timeout(const Duration(seconds: 60));
+    } catch (_) {
+      return false;
+    }
+    if (r.statusCode >= 400) return false;
+    await _startHub(base, jsonDecode(r.body) as Map<String, dynamic>);
+    return true;
   }
 
   /// A list to pick one from (floors); null when closed.

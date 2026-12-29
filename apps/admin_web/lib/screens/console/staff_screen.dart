@@ -271,6 +271,7 @@ class _StaffEditorState extends State<_StaffEditor> {
   late String? _customRoleId = widget.user?['customRoleId'] as String? ?? widget.customRoles.firstOrNull?['id'] as String?;
   late bool _canDiscount = widget.user?['canDiscount'] as bool? ?? false;
   late bool _webAccess = widget.user?['webAccess'] as bool? ?? false;
+  late bool _superMain = widget.user?['superMainDevice'] as bool? ?? false;
   late bool _active = widget.user == null || widget.user!['status'] == 'active';
   // for now the owner / admin sets the PIN and the person is active at once — no invite email to wait for.
   // (The server still supports sendInvite; flip this to bring the email option back.)
@@ -331,6 +332,8 @@ class _StaffEditorState extends State<_StaffEditor> {
           if (widget.user!['role'] != 'owner') ...{
             'role': _role, 'canDiscount': _role == 'cashier' && _canDiscount, 'webAccess': _webAccess, 'status': _active ? 'active' : 'disabled',
             if (_role == 'custom') 'customRoleId': _customRoleId,
+            // owner only on the server: sent only when it changed, so a Restaurant Admin saving other fields is not refused
+            if (_superMain != (widget.user!['superMainDevice'] == true)) 'superMainDevice': _superMain,
           },
           if (pin.isNotEmpty) 'pin': pin,
           if (_floors.length > 1) 'assignedFloorId': _floorId,
@@ -465,6 +468,14 @@ class _StaffEditorState extends State<_StaffEditor> {
             onChanged: (v) => setState(() => _active = v),
             title: const Text('Active'),
             subtitle: const Text('Turned-off people cannot sign in anywhere'),
+          ),
+          SwitchListTile(
+            key: const Key('staff-super-main'),
+            contentPadding: EdgeInsets.zero,
+            value: _superMain && _active,
+            onChanged: _active ? (v) => setState(() => _superMain = v) : null,
+            title: const Text('Super Main Device'),
+            subtitle: const Text('After a reset, Wi-Fi change or new phone, email + PIN on any phone makes it the main device, if none is online'),
           ),
         ],
         if (_isNew && _role == 'it_admin') ...[
