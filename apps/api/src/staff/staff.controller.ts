@@ -7,7 +7,7 @@ import { hashPassword } from '../auth/auth.service';
 import { randomToken, sha256 } from '../common/crypto';
 import { Audited, Public, RequirePermissions, RequiresFeature } from '../common/decorators';
 import { loadUserActor } from '../common/guards';
-import { SyncService } from '../sync/sync.service';
+import { rotateHubKey, SyncService } from '../sync/sync.service';
 import { badRequest, conflict, forbidden, notFound } from '../common/errors';
 import type { Prisma } from '@prisma/client';
 import {
@@ -303,6 +303,15 @@ export class StaffController {
           ...(pinHash ? { pinHash, pinSetAt: new Date(), failedLoginCount: 0, lockedUntil: null } : {}),
         },
       });
+      const lostSuperMain = before.superMainDevice && (b.superMainDevice === false || (b.status !== undefined && b.status !== 'active'));
+      if (lostSuperMain) {
+        // the phones this person recovered stop for good: a flag turned on again later needs a fresh recovery
+        const devs = await tx.device.findMany({ where: { recoveredByUserId: id, revokedAt: null }, select: { branchId: true } });
+        if (devs.length) {
+          await tx.device.updateMany({ where: { recoveredByUserId: id, revokedAt: null }, data: { revokedAt: new Date(), isHub: false, isPrimary: false } });
+          for (const branchId of new Set(devs.map((d) => d.branchId))) await rotateHubKey(tx, branchId);
+        }
+      }
       if (role && role.role !== 'owner' && (b.role || b.customRoleId || b.canDiscount !== undefined)) {
         const nextRole = b.role ?? role.role;
         const canDiscount = b.canDiscount ?? role.extraPermissions.includes('discount.apply');

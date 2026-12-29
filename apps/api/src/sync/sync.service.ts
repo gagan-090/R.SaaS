@@ -122,11 +122,7 @@ export class SyncService {
     if (!d || d.revokedAt) throw unauthorized('invalid_device_token', 'Unknown or revoked device');
     const t = await this.db.platform((tx) => tx.restaurantTenant.findUnique({ where: { id: d.tenantId }, select: { status: true } }));
     if (t?.status === 'archived' || t?.status === 'deleted') throw unauthorized('restaurant_closed', 'This restaurant is closed');
-    if (d.recoveredByUserId) {
-      // a recovered main device lives only while its Super Main Device stays active and keeps the flag: turning either off stops it at once
-      const sm = await this.db.platform((tx) => tx.user.findUnique({ where: { id: d.recoveredByUserId! }, select: { status: true, superMainDevice: true } }));
-      if (!sm || sm.status !== 'active' || !sm.superMainDevice) throw unauthorized('recovery_revoked', 'This main device was revoked: its Super Main Device is no longer active');
-    }
+    if (d.recoveredByUserId) await this.assertRecoveredActive(d.recoveredByUserId);
     await this.db.tenant(d.tenantId, (tx) => tx.device.update({ where: { id: d.id }, data: { lastSeenAt: new Date() } }));
     return { deviceId: d.id, tenantId: d.tenantId, branchId: d.branchId, recoveredByUserId: d.recoveredByUserId };
   }
@@ -301,11 +297,18 @@ export class SyncService {
    * The terminal claims the main-device role with the code from its hub: a new cloud device (the hub) is created,
    * the old main device stops being the hub, and the terminal gets its cloud token + the branch facts to run the hub.
    */
+  /** A main device recovered by a Super Main Device works only while that person is active and keeps the flag. */
+  async assertRecoveredActive(recoveredByUserId: string) {
+    const sm = await this.db.platform((tx) => tx.user.findUnique({ where: { id: recoveredByUserId }, select: { status: true, superMainDevice: true } }));
+    if (!sm || sm.status !== 'active' || !sm.superMainDevice) throw unauthorized('recovery_revoked', 'This main device was revoked: its Super Main Device is no longer active');
+  }
+
   async claimPromotion(code: string, name: string | undefined, platform: 'windows' | 'android' | 'ios') {
     const hash = sha256(code);
     const old = await this.db.platform((tx) => tx.device.findFirst({ where: { revokedAt: null, promotion: { path: ['codeHash'], equals: hash } } }));
     const pr = old?.promotion as { expiresAt: string; name?: string; floorId?: string | null } | null;
     if (!old || !pr || new Date(pr.expiresAt).getTime() < Date.now()) throw unauthorized('invalid_promotion_code', 'This request to become the main device has expired. Ask again from the console.');
+    if (old.recoveredByUserId) await this.assertRecoveredActive(old.recoveredByUserId);
     const token = randomToken(32);
     const { dev, branch } = await this.db.tenant(old.tenantId, async (tx) => {
       // the terminal takes the floor the owner picked (older requests: the old main device's floor, or the whole branch)
