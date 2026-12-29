@@ -103,6 +103,13 @@ export class StaffController {
 
   private isOwner = (a: Actor) => a.roles.includes('owner');
 
+  /** A Super Main Device's login (PIN, email, status, unlock) is changed by the owner or the person only: otherwise a Restaurant Admin could become the phone that takes over the hub. */
+  private guardSuperMain(a: Actor, u: { id: string; superMainDevice: boolean }) {
+    if (u.superMainDevice && !this.isOwner(a) && a.id !== u.id) {
+      throw forbidden('owner_only', 'Only the owner can change a Super Main Device\'s login, PIN or status');
+    }
+  }
+
   /**
    * What an actor may hand out. Owners: any role their plan allows. Restaurant Admins: the standard staff roles
    * (cashier, waiter, chef, auditor) — never another admin or the owner — and only custom roles / extra grants made of
@@ -249,6 +256,7 @@ export class StaffController {
   @ApiBody(apiBody(HubStaffBody))
   async createFromHub(@Headers('x-device-token') token: string | undefined, @Body(zbody(HubStaffBody)) b: z.infer<typeof HubStaffBody>, @Req() req: AppRequest, @AuditCtx() audit: AuditDetails) {
     const dev = await this.sync.authenticateDevice(token);
+    if (dev.recoveredByUserId && b.actorUserId !== dev.recoveredByUserId) throw forbidden('recovered_device', 'This main device was recovered by its Super Main Device and can act only as that person');
     const actor = await loadUserActor(this.db, this.licenses, b.actorUserId, dev.tenantId);
     if (!actor.permissions.has('staff.manage')) throw forbidden('missing_permission', 'Only the owner or a Restaurant Admin can add people');
     if (actor.branchIds.length && !actor.branchIds.includes(dev.branchId)) throw forbidden('branch_scope', 'Not your branch');
@@ -269,6 +277,7 @@ export class StaffController {
     const r = await this.t(a, async (tx) => {
       const before = await tx.user.findUnique({ where: { id }, include: { roles: { include: { customRole: true } } } });
       if (!before) throw notFound('Employee');
+      if (before.superMainDevice && (b.email || b.pin || b.status !== undefined)) this.guardSuperMain(a, before);
       const role = before.roles[0];
       const ent = await this.licenses.entitlement(tx, a.tenantId!);
       // turning someone off is always allowed (a leaver must lose access even without a plan)
@@ -309,7 +318,7 @@ export class StaffController {
         // signed out of the web everywhere at once; hubs drop them on the next config pull
         await this.db.platform((p) => p.refreshToken.updateMany({ where: { subjectType: 'user', subjectId: id, revokedAt: null }, data: { revokedAt: new Date() } }));
       }
-      const pick = (u: typeof after) => ({ name: u.name, email: u.email, phone: u.phone, status: u.status, webAccess: u.webAccess, assignedFloorId: u.assignedFloorId });
+      const pick = (u: typeof after) => ({ name: u.name, email: u.email, phone: u.phone, status: u.status, webAccess: u.webAccess, superMainDevice: u.superMainDevice, assignedFloorId: u.assignedFloorId });
       return {
         before: { ...pick(before), role: role?.role, customRole: role?.customRole?.name ?? null },
         after: { ...pick(after), role: b.role ?? role?.role, pinChanged: !!pinHash },
@@ -328,6 +337,7 @@ export class StaffController {
     const r = await this.t(a, async (tx) => {
       const u = await tx.user.findUnique({ where: { id }, include: { roles: true } });
       if (!u) throw notFound('Employee');
+      this.guardSuperMain(a, u);
       if (u.roles.some((x) => x.role === 'it_admin') && !this.isOwner(a)) throw forbidden('owner_only', 'Only the owner can reset a Restaurant Admin');
       if (u.status !== 'active') throw badRequest('inactive', 'Turn the employee on first');
       return { purpose: u.pinHash ? ('reset' as const) : ('invite' as const), ...(await this.sendPinLink(tx, a, u, u.pinHash ? 'reset' : 'invite')) };
@@ -345,6 +355,7 @@ export class StaffController {
     await this.t(a, async (tx) => {
       const u = await tx.user.findUnique({ where: { id } });
       if (!u) throw notFound('Employee');
+      this.guardSuperMain(a, u);
       await tx.user.update({ where: { id }, data: { failedLoginCount: 0, lockedUntil: null } });
     });
     Object.assign(audit, { objectType: 'user', objectId: id });

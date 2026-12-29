@@ -16,6 +16,7 @@ import { AuthService } from '../auth/auth.service';
 import { LicenseService } from '../licensing/license.service';
 import { RelayService } from '../relay/relay.service';
 import { SyncService } from './sync.service';
+import { pinProblem } from '../staff/pin-policy';
 
 const RecoverHubBody = z.object({
   email: z.string().trim().toLowerCase().email(),
@@ -115,21 +116,28 @@ export class SyncController {
   @ApiBody(apiBody(RecoverHubBody))
   async recoverHub(@Body(zbody(RecoverHubBody)) b: z.infer<typeof RecoverHubBody>, @Ip() ip: string, @Headers('user-agent') ua?: string) {
     const meta = { ip, userAgent: ua };
-    const invalid = () => new AppError(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Invalid email or PIN');
     const user = await this.db.platform((tx) => tx.user.findUnique({ where: { email: b.email }, include: { roles: true, tenant: true } }));
+    const deny = async (status: HttpStatus, code: string, msg: string, userId?: string, tenantId?: string): Promise<never> => {
+      await this.audit.record({ action: 'auth.login_failed', tenantId, objectType: 'user', objectId: userId, after: { email: b.email, code, method: 'pin', via: 'recover_hub' } }, null, meta);
+      throw new AppError(status, code, msg);
+    };
     if (!user) {
       await argon2.hash(b.pin).catch(() => undefined); // same timing as a real check
-      throw invalid();
+      return deny(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Invalid email or PIN');
     }
-    if (user.lockedUntil && user.lockedUntil > new Date()) throw new AppError(HttpStatus.UNAUTHORIZED, 'account_locked', 'Too many wrong PINs. Try again in 15 minutes or ask the owner to unlock you.');
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      return deny(HttpStatus.UNAUTHORIZED, 'account_locked', 'Too many wrong PINs. Try again in 15 minutes or ask the owner to unlock you.', user.id, user.tenantId);
+    }
     const valid = !!user.pinHash && (await argon2.verify(user.pinHash, b.pin).catch(() => false));
     if (!valid) {
       await this.auth.registerFailure({ typ: 'user', id: user.id, tid: user.tenantId });
-      throw invalid();
+      return deny(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Invalid email or PIN', user.id, user.tenantId);
     }
     if (user.status !== 'active' || user.tenant.status !== 'active' || !user.superMainDevice) {
-      throw new AppError(HttpStatus.FORBIDDEN, 'not_super_main', 'Only a Super Main Device can make this phone the main device. Ask the owner.');
+      return deny(HttpStatus.FORBIDDEN, 'not_super_main', 'Only a Super Main Device can make this phone the main device. Ask the owner.', user.id, user.tenantId);
     }
+    if (user.roles.some((r) => r.role === 'owner')) return deny(HttpStatus.FORBIDDEN, 'use_password', 'Owners sign in with email and password', user.id, user.tenantId);
+    if (pinProblem(b.pin)) return deny(HttpStatus.FORBIDDEN, 'pin_change_required', 'Your PIN is too simple. Use "Forgot PIN" to choose a new one.', user.id, user.tenantId);
     const ent = await this.db.tenant(user.tenantId, (tx) => this.licenses.entitlement(tx, user.tenantId));
     if (!ent.features.includes('offline.single')) throw forbidden('feature_not_in_plan', 'The main device is not in your plan');
     const scope = user.roles[0]?.branchIds ?? [];
@@ -147,7 +155,7 @@ export class SyncController {
       const floorId = hubs[0]?.floorId ?? null;
       const isPrimary = await this.sync.demoteHubs(tx, branch.id, floorId);
       const dev = await tx.device.create({
-        data: { name: b.name, platform: b.platform, branchId: branch.id, tenantId: user.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId, isPrimary },
+        data: { name: b.name, platform: b.platform, branchId: branch.id, tenantId: user.tenantId, isHub: true, deviceTokenHash: sha256(token), floorId, isPrimary, recoveredByUserId: user.id },
       });
       return { dev, branch };
     });

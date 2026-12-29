@@ -403,6 +403,7 @@ model Device {
   name            String
   platform        DevicePlatform
   isHub           Boolean        @default(false) @map("is_hub")
+  recoveredByUserId String?      @map("recovered_by_user_id") @db.Uuid // Super Main Device that made it the main device: it may act only as that person
   deviceTokenHash String         @unique @map("device_token_hash")
   pairedAt        DateTime       @default(now()) @map("paired_at") @db.Timestamptz(3)
   lastSeenAt      DateTime?      @map("last_seen_at") @db.Timestamptz(3)

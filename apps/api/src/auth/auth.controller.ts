@@ -6,7 +6,7 @@ import { authLimit } from '../common/decorators';
 import type { Actor, AppRequest } from '../common/actor';
 import { CurrentActor } from '../common/actor';
 import { AllowEnrollmentToken, AuthenticatedOnly, Public } from '../common/decorators';
-import { badRequest } from '../common/errors';
+import { badRequest, forbidden } from '../common/errors';
 import { apiBody, zbody } from '../common/validation';
 import { DbService } from '../db/db.service';
 import { LicenseService } from '../licensing/license.service';
@@ -38,6 +38,7 @@ export class AuthController {
   @ApiBody(apiBody(z.object({ actorUserId: z.string().uuid() })))
   async consoleSession(@Headers('x-device-token') token: string | undefined, @Body(zbody(z.object({ actorUserId: z.string().uuid() }))) b: { actorUserId: string }, @Req() req: AppRequest, @Ip() ip: string, @Headers('user-agent') ua?: string) {
     const dev = await this.sync.authenticateDevice(token);
+    if (dev.recoveredByUserId && b.actorUserId !== dev.recoveredByUserId) throw forbidden('recovered_device', 'This main device was recovered by its Super Main Device and can act only as that person');
     return this.auth.consoleSessionForHub(dev.tenantId, b.actorUserId, dev.deviceId, meta(req, ip, ua));
   }
 

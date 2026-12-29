@@ -61,6 +61,7 @@ export interface DeviceCtx {
   deviceId: string;
   tenantId: string;
   branchId: string;
+  recoveredByUserId: string | null;
 }
 
 @Injectable()
@@ -122,7 +123,7 @@ export class SyncService {
     const t = await this.db.platform((tx) => tx.restaurantTenant.findUnique({ where: { id: d.tenantId }, select: { status: true } }));
     if (t?.status === 'archived' || t?.status === 'deleted') throw unauthorized('restaurant_closed', 'This restaurant is closed');
     await this.db.tenant(d.tenantId, (tx) => tx.device.update({ where: { id: d.id }, data: { lastSeenAt: new Date() } }));
-    return { deviceId: d.id, tenantId: d.tenantId, branchId: d.branchId };
+    return { deviceId: d.id, tenantId: d.tenantId, branchId: d.branchId, recoveredByUserId: d.recoveredByUserId };
   }
 
   /** Exactly-once storage: event_id is the primary key; a replayed event returns "duplicate" and writes nothing. */
